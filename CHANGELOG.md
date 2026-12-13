@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.11.3] - 2026-12-13
+
+### Added
+
+- Logs page: errors and warnings grouped by cause with counts (click a cause
+  to list its files), level filter, search, "Open log file". The log is also
+  written to `compactor.log` next to the incompressible list. The tab shows
+  the number of errors.
+- Scan problems (unreadable folders, files whose size can't be read) are
+  logged instead of being silently ignored
+
+### Changed
+
+- The single "excluded" line is replaced by one line per reason, each with
+  its own colour in the bar: patterns, empty or outside size limits,
+  online-only, system/read-only/temporary/LZNT1, incompressible by estimate,
+  incompressible because Windows says compression is not beneficial, no size
+  reduction after compression, incompressible from older versions (reason
+  unknown), errors
+- The incompressible list remembers why each file is on it; the Exclusions
+  page shows the reason and you can search by it
+- Taller main window so that every line fits
+
 ## [0.11.2] - 2026-12-13
 
 ### Added

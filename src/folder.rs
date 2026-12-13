@@ -13,7 +13,9 @@ use winapi::um::winnt::{
 };
 
 use crate::background::{Background, ControlToken};
+use crate::log;
 use crate::compression::CLOUD_ONLY_ATTRIBUTES;
+use crate::pathdb::Reason as IncompressibleReason;
 use crate::persistence::pathdb;
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,38 +53,79 @@ pub enum SkipReason {
     System,
     Temporary,
     Lznt1,
-    Incompressible,
+    Incompressible(IncompressibleReason),
     Cloud,
     Error,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Default)]
+pub struct Tally {
+    pub count: usize,
+    pub physical_size: u64,
+}
+
+impl Tally {
+    fn add(&mut self, fi: &FileInfo) {
+        self.count += 1;
+        self.physical_size += fi.physical_size;
+    }
+}
+
+/// Per-reason breakdown of the "excluded" group, one main-window row each.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct SkipReasons {
-    pub pattern: usize,
+    pub pattern: Tally,
+    /// Empty files and files outside the configured size limits.
+    pub size: Tally,
+    pub cloud: Tally,
+    /// System, read-only, temporary and LZNT1-compressed files.
+    pub attributes: Tally,
+    pub estimate: Tally,
+    pub not_beneficial: Tally,
+    pub no_gain: Tally,
+    pub unknown: Tally,
+    pub error: Tally,
+    // Details for the combined rows (counts only).
     pub empty: usize,
-    pub size: usize,
     pub readonly: usize,
     pub system: usize,
     pub temporary: usize,
     pub lznt1: usize,
-    pub incompressible: usize,
-    pub cloud: usize,
-    pub error: usize,
 }
 
 impl SkipReasons {
-    fn add(&mut self, reason: SkipReason) {
+    fn add(&mut self, reason: SkipReason, fi: &FileInfo) {
         match reason {
-            SkipReason::Pattern => self.pattern += 1,
-            SkipReason::Empty => self.empty += 1,
-            SkipReason::Size => self.size += 1,
-            SkipReason::ReadOnly => self.readonly += 1,
-            SkipReason::System => self.system += 1,
-            SkipReason::Temporary => self.temporary += 1,
-            SkipReason::Lznt1 => self.lznt1 += 1,
-            SkipReason::Incompressible => self.incompressible += 1,
-            SkipReason::Cloud => self.cloud += 1,
-            SkipReason::Error => self.error += 1,
+            SkipReason::Pattern => self.pattern.add(fi),
+            SkipReason::Empty => {
+                self.empty += 1;
+                self.size.add(fi)
+            }
+            SkipReason::Size => self.size.add(fi),
+            SkipReason::ReadOnly => {
+                self.readonly += 1;
+                self.attributes.add(fi)
+            }
+            SkipReason::System => {
+                self.system += 1;
+                self.attributes.add(fi)
+            }
+            SkipReason::Temporary => {
+                self.temporary += 1;
+                self.attributes.add(fi)
+            }
+            SkipReason::Lznt1 => {
+                self.lznt1 += 1;
+                self.attributes.add(fi)
+            }
+            SkipReason::Incompressible(r) => match r {
+                IncompressibleReason::Estimate => self.estimate.add(fi),
+                IncompressibleReason::NotBeneficial => self.not_beneficial.add(fi),
+                IncompressibleReason::NoGain => self.no_gain.add(fi),
+                IncompressibleReason::Unknown => self.unknown.add(fi),
+            },
+            SkipReason::Cloud => self.cloud.add(fi),
+            SkipReason::Error => self.error.add(fi),
         }
     }
 }
@@ -162,7 +205,7 @@ impl FolderInfo {
 
     /// Add a file to the skipped group, recording why.
     pub fn skip(&mut self, reason: SkipReason, fi: FileInfo) {
-        self.skip_reasons.add(reason);
+        self.skip_reasons.add(reason, &fi);
         self.push(FileKind::Skipped, fi);
     }
 
@@ -281,10 +324,32 @@ impl Background for FolderScan {
         let walker = WalkDir::new(&path)
             .into_iter()
             .filter_entry(|e| e.file_type().is_file() || !excludes.is_match(e.path()))
-            .filter_map(|e| e.map_err(|e| eprintln!("Error: {:?}", e)).ok())
+            .filter_map(|e| {
+                e.map_err(|e| {
+                    let p = e.path().map(Path::to_path_buf).unwrap_or_default();
+                    let msg = match e.io_error() {
+                        Some(io) => format!("Cannot read: {}", io),
+                        None => format!("Cannot read: {}", e),
+                    };
+                    log::warning("scan", &p, msg);
+                })
+                .ok()
+            })
             .filter(|e| e.file_type().is_file())
-            .filter_map(|e| e.metadata().map(|md| (e, md)).ok())
-            .filter_map(|(e, md)| e.path().size_on_disk().map(|s| (e, md, s)).ok())
+            .filter_map(|e| match e.metadata() {
+                Ok(md) => Some((e, md)),
+                Err(err) => {
+                    log::warning("scan", e.path(), format!("Cannot read file information: {}", err));
+                    None
+                }
+            })
+            .filter_map(|(e, md)| match e.path().size_on_disk() {
+                Ok(s) => Some((e, md, s)),
+                Err(err) => {
+                    log::warning("scan", e.path(), format!("Cannot get size on disk: {}", err));
+                    None
+                }
+            })
             .enumerate();
 
         let mut legacy_hits: Vec<PathBuf> = Vec::new();
@@ -344,11 +409,11 @@ impl Background for FolderScan {
                 Some(SkipReason::Lznt1)
             } else if excludes.is_match(entry.path()) || !rules.included(entry.path()) {
                 Some(SkipReason::Pattern)
-            } else if incompressible.contains_listed(entry.path()) {
-                Some(SkipReason::Incompressible)
+            } else if let Some(r) = incompressible.reason_for(entry.path()) {
+                Some(SkipReason::Incompressible(r))
             } else if incompressible.contains_legacy(entry.path()) {
                 legacy_hits.push(entry.path().to_path_buf());
-                Some(SkipReason::Incompressible)
+                Some(SkipReason::Incompressible(IncompressibleReason::Unknown))
             } else {
                 None
             };

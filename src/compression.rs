@@ -38,7 +38,18 @@ pub struct Job {
 pub struct JobResult {
     pub path: PathBuf,
     pub info: FileInfo,
-    pub result: io::Result<bool>,
+    pub result: io::Result<Outcome>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Outcome {
+    /// Windows accepted the compression request.
+    Compressed,
+    /// Skipped: the estimated ratio was at or above the threshold.
+    Estimate(f32),
+    /// Windows refused with ERROR_COMPRESSION_NOT_BENEFICIAL.
+    NotBeneficial,
+    Decompressed,
 }
 
 /// Attributes of cloud placeholders (OneDrive etc.) whose data is not on the
@@ -62,7 +73,7 @@ pub fn is_cloud_only(err: &io::Error) -> bool {
     err.get_ref().map_or(false, |e| e.is::<CloudOnly>())
 }
 
-fn handle_file(file: &Path, op: Operation) -> io::Result<bool> {
+fn handle_file(file: &Path, op: Operation) -> io::Result<Outcome> {
     let meta = std::fs::metadata(&file)?;
     let attrs = meta.file_attributes();
 
@@ -101,7 +112,7 @@ fn handle_open_file(
     meta: &std::fs::Metadata,
     lznt1: bool,
     op: Operation,
-) -> io::Result<bool> {
+) -> io::Result<Outcome> {
     let mut access = FILE_WRITE_ATTRIBUTES | FILE_READ_DATA;
     if lznt1 {
         access |= FILE_WRITE_DATA;
@@ -121,24 +132,31 @@ fn handle_open_file(
                 // WOF compression can't be applied on top of NTFS compression.
                 compact::ntfs_uncompress_file_handle(&handle)?;
             }
+            let wof = |handle: &std::fs::File| {
+                compact::compress_file_handle(handle, compression).map(|ok| {
+                    if ok {
+                        Outcome::Compressed
+                    } else {
+                        Outcome::NotBeneficial
+                    }
+                })
+            };
             if ratio_threshold >= 1.0 {
-                compact::compress_file_handle(&handle, compression)
+                wof(&handle)
             } else {
                 let est = Compresstimator::with_block_size(8192);
                 match est.compresstimate(&handle, meta.len()) {
-                    Ok(ratio) if ratio < ratio_threshold => {
-                        compact::compress_file_handle(&handle, compression)
-                    }
-                    Ok(_) => Ok(false),
+                    Ok(ratio) if ratio < ratio_threshold => wof(&handle),
+                    Ok(ratio) => Ok(Outcome::Estimate(ratio)),
                     Err(e) => Err(e),
                 }
             }
         }
         Operation::Decompress => {
             if lznt1 {
-                compact::ntfs_uncompress_file_handle(&handle).map(|_| true)
+                compact::ntfs_uncompress_file_handle(&handle).map(|_| Outcome::Decompressed)
             } else {
-                compact::uncompress_file_handle(&handle).map(|_| true)
+                compact::uncompress_file_handle(&handle).map(|_| Outcome::Decompressed)
             }
         }
     })();

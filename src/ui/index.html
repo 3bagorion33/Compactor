@@ -13,6 +13,7 @@
           <li><button id="Button_Page_Compress" class="active" onclick="Gui.page('Compress')">⌛ Compact</button></li>
           <li><button id="Button_Page_Settings" onclick="Gui.page('Settings')">☸ Settings</button></li>
           <li><button id="Button_Page_Exclusions" onclick="Gui.page('Exclusions')">⊘ Exclusions</button></li>
+          <li><button id="Button_Page_Logs" onclick="Gui.page('Logs')">☰ Logs <span id="Log_Badge"></span></button></li>
           <li><button id="Button_Page_About" onclick="Gui.page('About')">⌕ About</button></li>
         </ul>
         <div style="text-align: right;margin: 4px">
@@ -52,14 +53,29 @@
           <div class="saved"><span class="box">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span id="Space_Saved">0 B</span> of <span id="Size_Logical">0 B</span> saved (<span id="Compress_Ratio">1.00</span>x, <span id="Size_Physical">0 B</span> on-disk)</div>
           <div class="compressed"><span class="box">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span id="Compressed_Size">0 B</span> in <span id="File_Count_Compressed">0</span> compressed</div>
           <div class="compressible"><span class="box">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span id="Compressible_Size">0 B</span> in <span id="File_Count_Compressible">0</span> compressible</div>
-          <div class="excluded"><span class="box">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span id="Skipped_Size">0 B</span> in <span id="File_Count_Skipped">0</span> excluded</div>
-          <div class="why" id="Skip_Reasons"></div>
+          <div class="skiprow" id="Row_pattern" style="display: none;"><span class="box" style="background-color: #ff9900;">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span class="size">0 B</span> in <span class="count">0</span> excluded by patterns <span class="detail"></span></div>
+          <div class="skiprow" id="Row_size" style="display: none;"><span class="box" style="background-color: #c9a227;">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span class="size">0 B</span> in <span class="count">0</span> empty or outside the size limits <span class="detail"></span></div>
+          <div class="skiprow" id="Row_cloud" style="display: none;"><span class="box" style="background-color: #8e7cc3;">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span class="size">0 B</span> in <span class="count">0</span> online-only, not downloaded <span class="detail"></span></div>
+          <div class="skiprow" id="Row_attributes" style="display: none;"><span class="box" style="background-color: #a0522d;">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span class="size">0 B</span> in <span class="count">0</span> system / read-only / temporary / NTFS LZNT1 <span class="detail"></span></div>
+          <div class="skiprow" id="Row_estimate" style="display: none;"><span class="box" style="background-color: #e06666;">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span class="size">0 B</span> in <span class="count">0</span> incompressible: estimate at or above the threshold <span class="detail"></span></div>
+          <div class="skiprow" id="Row_not_beneficial" style="display: none;"><span class="box" style="background-color: #b45f06;">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span class="size">0 B</span> in <span class="count">0</span> incompressible: Windows says not beneficial <span class="detail"></span></div>
+          <div class="skiprow" id="Row_no_gain" style="display: none;"><span class="box" style="background-color: #e69138;">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span class="size">0 B</span> in <span class="count">0</span> incompressible: no size reduction after compression <span class="detail"></span></div>
+          <div class="skiprow" id="Row_unknown" style="display: none;"><span class="box" style="background-color: #888888;">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span class="size">0 B</span> in <span class="count">0</span> incompressible: reason not recorded (older version) <span class="detail"></span></div>
+          <div class="skiprow" id="Row_error" style="display: none;"><span class="box" style="background-color: #ff2020;">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span class="size">0 B</span> in <span class="count">0</span> failed with an error (see Logs) <span class="detail"></span></div>
         </div>
 
         <div id="File_Count_Breakdown">
           <div id="Breakdown_Compressed"></div>
           <div id="Breakdown_Compressible"></div>
-          <div id="Breakdown_Skipped"></div>
+          <div class="seg" id="Seg_pattern" style="background-color: #ff9900;"></div>
+          <div class="seg" id="Seg_size" style="background-color: #c9a227;"></div>
+          <div class="seg" id="Seg_cloud" style="background-color: #8e7cc3;"></div>
+          <div class="seg" id="Seg_attributes" style="background-color: #a0522d;"></div>
+          <div class="seg" id="Seg_estimate" style="background-color: #e06666;"></div>
+          <div class="seg" id="Seg_not_beneficial" style="background-color: #b45f06;"></div>
+          <div class="seg" id="Seg_no_gain" style="background-color: #e69138;"></div>
+          <div class="seg" id="Seg_unknown" style="background-color: #888888;"></div>
+          <div class="seg" id="Seg_error" style="background-color: #ff2020;"></div>
           <div id="Breakdown_Saved"></div>
         </div>
       </section>
@@ -136,6 +152,32 @@
 
       <div id="Exclusions_Info"></div>
       <div id="Exclusions_List"></div>
+    </section>
+
+    <section class="page" id="Logs" style="display: none;">
+      <div class="ctr">
+        <select id="Log_Level">
+          <option value="problems">Errors and warnings</option>
+          <option value="error">Errors</option>
+          <option value="warning">Warnings</option>
+          <option value="info">Info</option>
+          <option value="all">Everything</option>
+        </select>
+        <input type="text" id="Log_Search" placeholder="Search in messages and paths..." spellcheck="false" autocomplete="off">
+      </div>
+      <div class="ctr">
+        <button class="analyse" onclick="Gui.log_refresh()">⟳ Refresh</button>
+        <button class="analyse" onclick="Action.log_open_file()">📄 Open log file</button>
+        <button class="stop" onclick="Action.log_clear()">🗑 Clear</button>
+      </div>
+
+      <div id="Log_Info"></div>
+
+      <h3 class="sub">Problems by cause <small>(click one to show only those files)</small></h3>
+      <div id="Log_Groups"></div>
+
+      <h3 class="sub">Entries <span id="Log_Filter"></span></h3>
+      <div id="Log_List"></div>
     </section>
 
     <section class="page" id="About" style="display: none;">

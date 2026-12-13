@@ -60,6 +60,14 @@ pub enum GuiRequest {
     ExclusionsClear {
         query: String,
     },
+    LogQuery {
+        level: String,
+        #[serde(default)]
+        group: Option<String>,
+        query: String,
+    },
+    LogClear,
+    LogOpenFile,
     ChooseFolder,
     Compress,
     Decompress,
@@ -97,9 +105,13 @@ pub enum GuiResponse {
         total: usize,
         matched: usize,
         legacy: u64,
-        items: Vec<String>,
+        items: Vec<(String, &'static str)>,
         limit: usize,
         message: Option<String>,
+    },
+    Log {
+        log: crate::log::Query,
+        limit: usize,
     },
     Folder {
         path: PathBuf,
@@ -232,7 +244,7 @@ pub fn spawn_gui() {
     let mut webview = web_view::builder()
         .title("Compactor")
         .content(Content::Html(html))
-        .size(750, 430)
+        .size(780, 700)
         .resizable(true)
         .debug(true)
         .user_data(())
@@ -287,6 +299,31 @@ pub fn spawn_gui() {
                 Ok(GuiRequest::ResetConfig) => {
                     store_config(&mut webview, Config::default());
                 }
+                Ok(GuiRequest::LogQuery { level, group, query }) => {
+                    let handle = webview.handle();
+                    std::thread::spawn(move || {
+                        let log = crate::log::query(&level, group.as_deref(), &query, LOG_LIMIT);
+                        GuiWrapper(handle).send(&GuiResponse::Log {
+                            log,
+                            limit: LOG_LIMIT,
+                        });
+                    });
+                }
+                Ok(GuiRequest::LogClear) => {
+                    crate::log::clear();
+                    message_dispatch(
+                        &mut webview,
+                        &GuiResponse::Log {
+                            log: crate::log::query("all", None, "", LOG_LIMIT),
+                            limit: LOG_LIMIT,
+                        },
+                    );
+                }
+                Ok(GuiRequest::LogOpenFile) => {
+                    if let Some(path) = crate::log::file_path() {
+                        let _ = open::that(path);
+                    }
+                }
                 Ok(GuiRequest::ExclusionsQuery { query }) => {
                     let handle = webview.handle();
                     std::thread::spawn(move || exclusions_reply(handle, &query, None));
@@ -300,6 +337,7 @@ pub fn spawn_gui() {
                             let _ = db.save();
                             n
                         };
+                        crate::log::info("exclusions", "", format!("Removed {} selected entries from the incompressible list", removed));
                         exclusions_reply(handle, &query, Some(format!("Removed {} entries", removed)));
                     });
                 }
@@ -324,6 +362,7 @@ pub fn spawn_gui() {
                             let _ = db.save();
                             n
                         };
+                        crate::log::info("exclusions", "", format!("Removed {} entries matching \"{}\" from the incompressible list", removed, query.trim()));
                         exclusions_reply(handle, &query, Some(format!("Removed {} entries", removed)));
                     });
                 }
@@ -348,7 +387,11 @@ pub fn spawn_gui() {
                         exclusions_reply(
                             handle,
                             &query,
-                            Some(format!("Removed {} entries for files that no longer exist", removed)),
+                            Some({
+                                let m = format!("Removed {} entries for files that no longer exist", removed);
+                                crate::log::info("exclusions", "", &m);
+                                m
+                            }),
                         );
                     });
                 }
@@ -360,8 +403,14 @@ pub fn spawn_gui() {
                         }
                         let res = pathdb().write().unwrap().clear();
                         let msg = match res {
-                            Ok(()) => "Cleared".to_string(),
-                            Err(e) => format!("Error clearing list: {}", e),
+                            Ok(()) => {
+                                crate::log::info("exclusions", "", "Incompressible list cleared");
+                                "Cleared".to_string()
+                            }
+                            Err(e) => {
+                                crate::log::error("exclusions", "", format!("Error clearing incompressible list: {}", e));
+                                format!("Error clearing list: {}", e)
+                            }
                         };
                         exclusions_reply(handle, &query, Some(msg));
                     });
@@ -445,6 +494,7 @@ fn store_config<T>(webview: &mut web_view::WebView<'_, T>, s: Config) {
 }
 
 const EXCLUSIONS_LIMIT: usize = 500;
+const LOG_LIMIT: usize = 500;
 
 fn exclusions_reply<T>(handle: Handle<T>, query: &str, message: Option<String>) {
     let q = pathdb().read().unwrap().query(query, EXCLUSIONS_LIMIT);

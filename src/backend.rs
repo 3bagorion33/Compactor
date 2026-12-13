@@ -6,8 +6,10 @@ use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, TryRecvError};
 use filesize::PathExt;
 
 use crate::background::BackgroundHandle;
-use crate::compression::{is_cloud_only, Job, JobResult, Operation, WorkerPool};
-use crate::folder::{FileKind, FolderInfo, FolderScan, ScanRules, SkipReason};
+use crate::compression::{is_cloud_only, Job, JobResult, Operation, Outcome, WorkerPool};
+use crate::log;
+use crate::pathdb::Reason;
+use crate::folder::{FileInfo, FileKind, FolderInfo, FolderScan, ScanRules, SkipReason};
 use crate::gui::{GuiRequest, GuiWrapper};
 use crate::persistence::{config, pathdb};
 
@@ -26,6 +28,14 @@ fn format_size(size: u64, decimal: bool) -> String {
         options::BINARY
     })
     .expect("file size")
+}
+
+fn scan_totals(info: &FolderInfo) -> String {
+    let s = info.summary();
+    format!(
+        ": {} compressed, {} compressible, {} excluded",
+        s.compressed.count, s.compressible.count, s.skipped.count
+    )
 }
 
 impl<T> Backend<T> {
@@ -81,6 +91,7 @@ impl<T> Backend<T> {
             }
         };
 
+        log::info("scan", &path, "Scan started");
         let scanner = FolderScan::new(path, rules);
         let task = BackgroundHandle::spawn(scanner);
         let start = Instant::now();
@@ -111,6 +122,11 @@ impl<T> Backend<T> {
 
             match task.wait_timeout(Duration::from_millis(25)) {
                 Some(Ok(info)) => {
+                    log::info(
+                        "scan",
+                        &info.path,
+                        format!("Scanned in {:.2?}{}", start.elapsed(), scan_totals(&info)),
+                    );
                     self.gui
                         .status(format!("Scanned in {:.2?}", start.elapsed()), Some(1.0));
                     self.gui.summary(info.summary());
@@ -119,6 +135,11 @@ impl<T> Backend<T> {
                     break;
                 }
                 Some(Err(info)) => {
+                    log::info(
+                        "scan",
+                        &info.path,
+                        format!("Scan stopped after {:.2?}{}", start.elapsed(), scan_totals(&info)),
+                    );
                     self.gui.status(
                         format!("Scan stopped after {:.2?}", start.elapsed()),
                         Some(0.5),
@@ -168,6 +189,7 @@ impl<T> Backend<T> {
             FileKind::Compressed
         };
         let verb = if compress { "Compacting" } else { "Expanding" };
+        let op_name = if compress { "compress" } else { "decompress" };
 
         let (job_tx, job_rx) = unbounded::<Job>();
         let (res_tx, res_rx) = unbounded::<JobResult>();
@@ -194,6 +216,21 @@ impl<T> Backend<T> {
         self.gui.compacting();
         self.gui
             .status(format!("{} with {} threads", verb, threads), Some(0.0));
+        log::info(
+            op_name,
+            &folder.path,
+            format!(
+                "{} started: {} files, {} threads{}",
+                verb,
+                folder.len(source),
+                threads,
+                if compress {
+                    format!(", {}, ratio threshold {:.2}", cfg.compression, cfg.ratio_threshold)
+                } else {
+                    String::new()
+                }
+            ),
+        );
 
         loop {
             // Keep the workers fed.
@@ -258,55 +295,45 @@ impl<T> Backend<T> {
                 in_flight = in_flight.saturating_sub(1);
                 done += 1;
 
-                if compress {
-                    match result {
-                        Ok(true) => {
-                            info.physical_size =
-                                path.size_on_disk().unwrap_or(info.physical_size);
+                let incompressible = |folder: &mut FolderInfo, info: FileInfo, reason: Reason| {
+                    pathdb().write().unwrap().insert(&path, reason);
+                    folder.skip(SkipReason::Incompressible(reason), info);
+                };
 
-                            // Irritatingly Windows can return success when it fails.
-                            if info.physical_size >= info.logical_size {
-                                pathdb().write().unwrap().insert(&path);
-                                folder.skip(SkipReason::Incompressible, info);
-                            } else {
-                                folder.push(FileKind::Compressed, info);
-                            }
-                        }
-                        Ok(false) => {
-                            pathdb().write().unwrap().insert(&path);
-                            folder.skip(SkipReason::Incompressible, info);
-                        }
-                        Err(ref err) if is_cloud_only(err) => {
-                            folder.skip(SkipReason::Cloud, info);
-                        }
-                        Err(err) => {
-                            errors += 1;
-                            self.gui.status(
-                                format!("Error: {}, {}", err, info.path.display()),
-                                Some(progress(done)),
-                            );
-                            last_update = Instant::now();
-                            folder.skip(SkipReason::Error, info);
+                match result {
+                    Ok(Outcome::Compressed) => {
+                        info.physical_size = path.size_on_disk().unwrap_or(info.physical_size);
+
+                        // Irritatingly Windows can return success when it fails.
+                        if info.physical_size >= info.logical_size {
+                            incompressible(&mut folder, info, Reason::NoGain);
+                        } else {
+                            folder.push(FileKind::Compressed, info);
                         }
                     }
-                } else {
-                    match result {
-                        Ok(_) => {
-                            info.physical_size = info.logical_size;
-                            folder.push(FileKind::Compressible, info);
-                        }
-                        Err(ref err) if is_cloud_only(err) => {
-                            folder.skip(SkipReason::Cloud, info);
-                        }
-                        Err(err) => {
-                            errors += 1;
-                            self.gui.status(
-                                format!("Error: {}, {}", err, info.path.display()),
-                                Some(progress(done)),
-                            );
-                            last_update = Instant::now();
-                            folder.skip(SkipReason::Error, info);
-                        }
+                    Ok(Outcome::Estimate(_)) => {
+                        incompressible(&mut folder, info, Reason::Estimate);
+                    }
+                    Ok(Outcome::NotBeneficial) => {
+                        incompressible(&mut folder, info, Reason::NotBeneficial);
+                    }
+                    Ok(Outcome::Decompressed) => {
+                        info.physical_size = info.logical_size;
+                        folder.push(FileKind::Compressible, info);
+                    }
+                    Err(ref err) if is_cloud_only(err) => {
+                        log::warning(op_name, &path, "Online-only cloud file, skipped (not downloaded)");
+                        folder.skip(SkipReason::Cloud, info);
+                    }
+                    Err(err) => {
+                        errors += 1;
+                        log::error(op_name, &path, &err);
+                        self.gui.status(
+                            format!("Error: {}, {}", err, info.path.display()),
+                            Some(progress(done)),
+                        );
+                        last_update = Instant::now();
+                        folder.skip(SkipReason::Error, info);
                     }
                 }
             }
@@ -399,6 +426,7 @@ impl<T> Backend<T> {
             )
         };
 
+        log::info(op_name, &folder.path, &msg);
         self.gui.status(msg, Some(progress(done)));
         self.gui.summary(folder.summary());
         self.gui.scanned();

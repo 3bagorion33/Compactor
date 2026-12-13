@@ -11,12 +11,73 @@ use std::path::{Path, PathBuf};
 
 use hashfilter::HashFilter;
 
+/// Why a file was put on the incompressible list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The compressibility estimate was at or above the configured threshold.
+    Estimate,
+    /// Windows refused: ERROR_COMPRESSION_NOT_BENEFICIAL.
+    NotBeneficial,
+    /// Windows reported success, but the size on disk did not shrink.
+    NoGain,
+    /// Recorded by an older version, which didn't keep the reason.
+    Unknown,
+}
+
+impl Reason {
+    fn code(self) -> char {
+        match self {
+            Reason::Estimate => 'E',
+            Reason::NotBeneficial => 'N',
+            Reason::NoGain => 'G',
+            Reason::Unknown => 'U',
+        }
+    }
+
+    fn from_code(c: char) -> Option<Self> {
+        match c {
+            'E' => Some(Reason::Estimate),
+            'N' => Some(Reason::NotBeneficial),
+            'G' => Some(Reason::NoGain),
+            'U' => Some(Reason::Unknown),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Reason::Estimate => "estimate",
+            Reason::NotBeneficial => "not_beneficial",
+            Reason::NoGain => "no_gain",
+            Reason::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    path: String,
+    reason: Reason,
+}
+
+/// Parse a line of incompressible.txt: `<code>\t<path>`, or a bare path as
+/// written by 0.11.0-0.11.2.
+fn parse_line(line: &str) -> (Reason, &str) {
+    let mut chars = line.chars();
+    if let (Some(c), Some('\t')) = (chars.next(), chars.next()) {
+        if let Some(r) = Reason::from_code(c) {
+            return (r, &line[2..]);
+        }
+    }
+    (Reason::Unknown, line)
+}
+
 #[derive(Debug, Default)]
 pub struct PathDb {
     backing: Option<PathBuf>,
     legacy_backing: Option<PathBuf>,
-    // lowercased key -> original path as recorded
-    paths: BTreeMap<String, String>,
+    // lowercased key -> original path as recorded, and why
+    paths: BTreeMap<String, Entry>,
     legacy: HashFilter,
     legacy_count: u64,
     loaded: bool,
@@ -28,7 +89,7 @@ pub struct Query {
     pub total: usize,
     pub matched: usize,
     pub legacy: u64,
-    pub items: Vec<String>,
+    pub items: Vec<(String, &'static str)>,
 }
 
 fn key_for(path: &str) -> String {
@@ -74,7 +135,14 @@ impl PathDb {
             let line = line?;
             let line = line.trim_end_matches('\r');
             if !line.is_empty() {
-                self.paths.insert(key_for(line), line.to_string());
+                let (reason, path) = parse_line(line);
+                self.paths.insert(
+                    key_for(path),
+                    Entry {
+                        path: path.to_string(),
+                        reason,
+                    },
+                );
             }
         }
 
@@ -98,8 +166,11 @@ impl PathDb {
         let tmp = path.with_extension("tmp");
         {
             let mut out = BufWriter::new(std::fs::File::create(&tmp)?);
-            for p in self.paths.values() {
-                out.write_all(p.as_bytes())?;
+            for e in self.paths.values() {
+                let mut code = [0u8; 4];
+                out.write_all(e.reason.code().encode_utf8(&mut code).as_bytes())?;
+                out.write_all(b"\t")?;
+                out.write_all(e.path.as_bytes())?;
                 out.write_all(b"\n")?;
             }
             out.into_inner()?.sync_all()?;
@@ -109,9 +180,13 @@ impl PathDb {
         Ok(())
     }
 
-    pub fn insert<P: AsRef<Path>>(&mut self, path: P) -> bool {
+    pub fn insert<P: AsRef<Path>>(&mut self, path: P, reason: Reason) -> bool {
         let s = path.as_ref().to_string_lossy().into_owned();
-        let inserted = self.paths.insert(key_for(&s), s).is_none();
+        let inserted = self
+            .paths
+            .insert(key_for(&s), Entry { path: s, reason })
+            .is_none();
+        self.dirty = true;
         if inserted {
             self.dirty = true;
         }
@@ -126,6 +201,13 @@ impl PathDb {
     pub fn contains_listed<P: AsRef<Path>>(&self, path: P) -> bool {
         self.paths
             .contains_key(&key_for(&path.as_ref().to_string_lossy()))
+    }
+
+    /// Why a listed path is on the list.
+    pub fn reason_for<P: AsRef<Path>>(&self, path: P) -> Option<Reason> {
+        self.paths
+            .get(&key_for(&path.as_ref().to_string_lossy()))
+            .map(|e| e.reason)
     }
 
     /// Only in the hashed list from older versions.
@@ -144,7 +226,7 @@ impl PathDb {
             if self.legacy.remove(p.as_path()) {
                 moved += 1;
             }
-            self.insert(p);
+            self.insert(p, Reason::Unknown);
         }
         if moved > 0 {
             self.legacy_count = self.legacy.len() as u64;
@@ -178,11 +260,11 @@ impl PathDb {
         let mut items = Vec::new();
         let mut matched = 0;
 
-        for (key, path) in &self.paths {
-            if Self::matches(&words, key) {
+        for (key, e) in &self.paths {
+            if Self::matches(&words, key) || Self::matches(&words, e.reason.name()) {
                 matched += 1;
                 if items.len() < limit {
-                    items.push(path.clone());
+                    items.push((e.path.clone(), e.reason.name()));
                 }
             }
         }
@@ -219,7 +301,8 @@ impl PathDb {
     pub fn remove_matching(&mut self, query: &str) -> usize {
         let words = Self::split_query(query);
         let before = self.paths.len();
-        self.paths.retain(|key, _| !Self::matches(&words, key));
+        self.paths
+            .retain(|key, e| !(Self::matches(&words, key) || Self::matches(&words, e.reason.name())));
         let removed = before - self.paths.len();
         if removed > 0 {
             self.dirty = true;
@@ -230,7 +313,7 @@ impl PathDb {
     /// Snapshot of all recorded paths, for checking existence without holding
     /// a lock on the database.
     pub fn all_paths(&self) -> Vec<String> {
-        self.paths.values().cloned().collect()
+        self.paths.values().map(|e| e.path.clone()).collect()
     }
 
     pub fn clear(&mut self) -> io::Result<()> {
@@ -256,9 +339,9 @@ fn pathdb_roundtrip() {
     let mut db = PathDb::default();
     db.set_backing(dir.path().join("list.txt"), dir.path().join("legacy.dat"));
     db.load().unwrap();
-    assert!(db.insert("C:\\Games\\Foo\\data.pak"));
-    assert!(!db.insert("c:\\games\\foo\\DATA.pak"));
-    db.insert("C:\\Games\\Bar\\other.bin");
+    assert!(db.insert("C:\\Games\\Foo\\data.pak", Reason::Estimate));
+    assert!(!db.insert("c:\\games\\foo\\DATA.pak", Reason::Estimate));
+    db.insert("C:\\Games\\Bar\\other.bin", Reason::NotBeneficial);
     db.save().unwrap();
 
     let mut db2 = PathDb::default();
@@ -267,6 +350,8 @@ fn pathdb_roundtrip() {
     assert_eq!(db2.len(), 2);
     assert!(db2.contains("C:\\GAMES\\foo\\data.pak"));
     assert_eq!(db2.query("foo PAK", 10).matched, 1);
+    assert_eq!(db2.reason_for("c:\\games\\bar\\other.bin"), Some(Reason::NotBeneficial));
+    assert_eq!(db2.query("not_beneficial", 10).matched, 1);
     assert_eq!(db2.remove_matching("games"), 2);
     assert_eq!(db2.len(), 0);
 }
@@ -298,4 +383,10 @@ fn pathdb_migrates_legacy() {
     assert_eq!(db2.len(), 1);
     assert!(!db2.contains_legacy(Path::new("C:\\a\\one.bin")));
     assert!(db2.contains_legacy(Path::new("C:\\a\\two.bin")));
+}
+
+#[test]
+fn pathdb_reads_old_format() {
+    assert_eq!(parse_line("C:\\x\\y.bin"), (Reason::Unknown, "C:\\x\\y.bin"));
+    assert_eq!(parse_line("E\tC:\\x\\y.bin"), (Reason::Estimate, "C:\\x\\y.bin"));
 }

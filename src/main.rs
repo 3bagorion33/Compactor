@@ -10,6 +10,7 @@ mod config;
 mod console;
 mod folder;
 mod gui;
+mod log;
 mod pathdb;
 mod persistence;
 

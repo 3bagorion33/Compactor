@@ -180,6 +180,18 @@ var Action = (function() {
 			external.invoke(JSON.stringify({ type: 'ExclusionsClear', query: query }));
 		},
 
+		log_query: function(level, group, query) {
+			external.invoke(JSON.stringify({ type: 'LogQuery', level: level, group: group, query: query }));
+		},
+
+		log_clear: function() {
+			external.invoke(JSON.stringify({ type: 'LogClear' }));
+		},
+
+		log_open_file: function() {
+			external.invoke(JSON.stringify({ type: 'LogOpenFile' }));
+		},
+
 		choose_folder: function() {
 			external.invoke(JSON.stringify({ type: 'ChooseFolder' }));
 		},
@@ -232,6 +244,10 @@ var Response = (function() {
 					Gui.set_exclusions(msg);
 					break;
 
+				case "Log":
+					Gui.set_log(msg);
+					break;
+
 				case "Folder":
 					Gui.set_folder(msg.path);
 					break;
@@ -266,6 +282,15 @@ var Gui = (function() {
 
 	var exclusion_items = [];
 	var exclusion_selected = {};
+	var log_group = null;
+	var exclusion_reasons = [];
+	var SKIP_KEYS = ["pattern", "size", "cloud", "attributes", "estimate", "not_beneficial", "no_gain", "unknown", "error"];
+	var REASON_LABELS = {
+		estimate: "estimate",
+		not_beneficial: "not beneficial",
+		no_gain: "no reduction",
+		unknown: "older version"
+	};
 
 	var num = function(sel, def) {
 		var v = parseFloat($(sel).val());
@@ -303,6 +328,14 @@ var Gui = (function() {
 			$("#Exclusions_Search").on("input", search);
 			$("#Exclusions_Search").on("keyup", search);
 
+			var log_search = Util.debounce(Gui.log_query, 200);
+			$("#Log_Search").on("input", log_search);
+			$("#Log_Search").on("keyup", log_search);
+			$("#Log_Level").on("change", function() { log_group = null; Gui.log_query(); });
+
+			// Keep the Logs page and the error badge fresh.
+			setInterval(Gui.log_query, 3000);
+
 			$("#Button_Reset").on("click", function() {
 				Action.reset_config();
 			});
@@ -316,6 +349,9 @@ var Gui = (function() {
 
 			if (page == "Exclusions") {
 				Action.exclusions_query(Gui.exclusions_query());
+			}
+			if (page == "Logs") {
+				Gui.log_query();
 			}
 		},
 
@@ -336,7 +372,12 @@ var Gui = (function() {
 		},
 
 		set_exclusions: function(msg) {
-			exclusion_items = msg.items;
+			exclusion_reasons = [];
+			exclusion_items = [];
+			for (var x = 0; x < msg.items.length; x++) {
+				exclusion_items.push(msg.items[x][0]);
+				exclusion_reasons.push(msg.items[x][1]);
+			}
 			var still = {};
 			var nsel = 0;
 			for (var i = 0; i < exclusion_items.length; i++) {
@@ -378,6 +419,10 @@ var Gui = (function() {
 				row.className = exclusion_selected[exclusion_items[j]] ? "row selected" : "row";
 				row.setAttribute("data-idx", "" + j);
 				row.title = exclusion_items[j];
+				var rs = document.createElement("span");
+				rs.className = "reason";
+				rs.appendChild(document.createTextNode(REASON_LABELS[exclusion_reasons[j]] || exclusion_reasons[j]));
+				row.appendChild(rs);
 				row.appendChild(document.createTextNode(exclusion_items[j]));
 				row.onclick = Gui.toggle_exclusion_row;
 				frag.appendChild(row);
@@ -529,7 +574,7 @@ var Gui = (function() {
 				compressed: {count: 0, logical_size: 0, physical_size: 0},
 				compressible: {count: 0, logical_size: 0, physical_size: 0},
 				skipped: {count: 0, logical_size: 0, physical_size: 0},
-				skip_reasons: {pattern: 0, empty: 0, size: 0, readonly: 0, system: 0, temporary: 0, lznt1: 0, incompressible: 0, cloud: 0, error: 0}
+				skip_reasons: null
 			});
 		},
 
@@ -544,37 +589,152 @@ var Gui = (function() {
 				$("#Compress_Ratio").text("1.00");
 			}
 
-			if (data.logical_size > 0) {
-				var total = data.logical_size;
-				$("#Compressed_Size").text(Util.bytes_to_human(data.compressed.physical_size));
-				$("#Compressible_Size").text(Util.bytes_to_human(data.compressible.physical_size));
-				$("#Skipped_Size").text(Util.bytes_to_human(data.skipped.physical_size));
-				document.getElementById("Breakdown_Compressed").style.width = "" + 100 * (data.compressed.physical_size / total).toFixed(2) + "%";
-				document.getElementById("Breakdown_Compressible").style.width = "" + 100 * (data.compressible.physical_size / total).toFixed(2) + "%";
-				document.getElementById("Breakdown_Skipped").style.width = "" + 100 * (data.skipped.physical_size / total).toFixed(2) + "%";
-			}
+			var total = data.logical_size;
+			var pct = function(size) {
+				return total > 0 ? "" + 100 * (size / total).toFixed(4) + "%" : "0";
+			};
+
+			$("#Compressed_Size").text(Util.bytes_to_human(data.compressed.physical_size));
+			$("#Compressible_Size").text(Util.bytes_to_human(data.compressible.physical_size));
+			document.getElementById("Breakdown_Compressed").style.width = pct(data.compressed.physical_size);
+			document.getElementById("Breakdown_Compressible").style.width = pct(data.compressible.physical_size);
 
 			$("#Space_Saved").text(Util.bytes_to_human(data.compressed.logical_size - data.compressed.physical_size));
 
 			$("#File_Count_Compressed").text(Util.format_number(data.compressed.count, 0));
 			$("#File_Count_Compressible").text(Util.format_number(data.compressible.count, 0));
-			$("#File_Count_Skipped").text(Util.format_number(data.skipped.count, 0));
 
 			var r = data.skip_reasons;
-			var parts = [];
-			if (r) {
-				if (r.pattern) parts.push("by patterns: " + Util.format_number(r.pattern, 0));
-				if (r.empty) parts.push("empty: " + Util.format_number(r.empty, 0));
-				if (r.size) parts.push("by size: " + Util.format_number(r.size, 0));
-				if (r.system) parts.push("system: " + Util.format_number(r.system, 0));
-				if (r.readonly) parts.push("read-only: " + Util.format_number(r.readonly, 0));
-				if (r.temporary) parts.push("temporary: " + Util.format_number(r.temporary, 0));
-				if (r.lznt1) parts.push("NTFS LZNT1: " + Util.format_number(r.lznt1, 0));
-				if (r.incompressible) parts.push("incompressible list: " + Util.format_number(r.incompressible, 0));
-				if (r.cloud) parts.push("online-only (not downloaded): " + Util.format_number(r.cloud, 0));
-				if (r.error) parts.push("errors: " + Util.format_number(r.error, 0));
+			var n = function(x) { return Util.format_number(x, 0); };
+			for (var i = 0; i < SKIP_KEYS.length; i++) {
+				var key = SKIP_KEYS[i];
+				var t = r ? r[key] : null;
+				var row = document.getElementById("Row_" + key);
+				var seg = document.getElementById("Seg_" + key);
+				if (!t || t.count === 0) {
+					row.style.display = "none";
+					seg.style.width = "0";
+					continue;
+				}
+				row.style.display = "";
+				$(row).find(".size").text(Util.bytes_to_human(t.physical_size));
+				$(row).find(".count").text(n(t.count));
+				seg.style.width = pct(t.physical_size);
+
+				var detail = [];
+				if (key == "size" && r.empty) detail.push(n(r.empty) + " empty");
+				if (key == "attributes") {
+					if (r.system) detail.push("system " + n(r.system));
+					if (r.readonly) detail.push("read-only " + n(r.readonly));
+					if (r.temporary) detail.push("temporary " + n(r.temporary));
+					if (r.lznt1) detail.push("LZNT1 " + n(r.lznt1));
+				}
+				$(row).find(".detail").text(detail.length ? "(" + detail.join(", ") + ")" : "");
 			}
-			$("#Skip_Reasons").text(parts.length ? "(" + parts.join(", ") + ")" : "");
+		},
+
+		// ---- Logs page ----
+
+		log_query: function() {
+			Action.log_query($("#Log_Level").val(), log_group, $("#Log_Search").val() || "");
+		},
+
+		log_refresh: function() {
+			Gui.log_query();
+		},
+
+		set_log: function(msg) {
+			var log = msg.log;
+			var badge = log.errors > 0 ? "(" + Util.format_number(log.errors, 0) + ")" : "";
+			$("#Log_Badge").text(badge);
+
+			if (document.getElementById("Logs").style.display == "none") return;
+
+			$("#Log_Info").text(
+				Util.format_number(log.total, 0) + " entries in this session: " +
+				Util.format_number(log.errors, 0) + " errors, " +
+				Util.format_number(log.warnings, 0) + " warnings. " +
+				(log.matched > log.items.length ? "Showing the newest " + Util.format_number(log.items.length, 0) + " of " + Util.format_number(log.matched, 0) + " matching. " : "") +
+				(log.file ? "Full log: " + log.file : "")
+			);
+
+			// Groups
+			var groups = document.getElementById("Log_Groups");
+			while (groups.firstChild) groups.removeChild(groups.firstChild);
+			if (log.groups.length === 0) {
+				var none = document.createElement("div");
+				none.className = "empty";
+				none.appendChild(document.createTextNode("Nothing here"));
+				groups.appendChild(none);
+			}
+			for (var g = 0; g < log.groups.length; g++) {
+				var grp = log.groups[g];
+				var gd = document.createElement("div");
+				gd.className = (log_group === grp.message) ? "group selected" : "group";
+				gd.setAttribute("data-msg", grp.message);
+				gd.onclick = Gui.log_group_click;
+
+				var cnt = document.createElement("span");
+				cnt.className = "count";
+				cnt.appendChild(document.createTextNode(Util.format_number(grp.count, 0)));
+				gd.appendChild(cnt);
+				gd.appendChild(Gui.level_badge(grp.level));
+				gd.appendChild(document.createTextNode(grp.message));
+				groups.appendChild(gd);
+			}
+
+			// Filter indicator
+			var filt = $("#Log_Filter");
+			filt.empty();
+			if (log_group !== null) {
+				var a = document.createElement("a");
+				a.appendChild(document.createTextNode("(only: " + log_group + " ✖)"));
+				a.onclick = function() { log_group = null; Gui.log_query(); };
+				filt.append(a);
+			}
+
+			// Entries
+			var list = document.getElementById("Log_List");
+			while (list.firstChild) list.removeChild(list.firstChild);
+			if (log.items.length === 0) {
+				var empty = document.createElement("div");
+				empty.className = "empty";
+				empty.appendChild(document.createTextNode("No entries"));
+				list.appendChild(empty);
+			}
+			var frag = document.createDocumentFragment();
+			for (var i = 0; i < log.items.length; i++) {
+				var e = log.items[i];
+				var d = document.createElement("div");
+				d.className = "entry";
+				d.appendChild(Gui.level_badge(e.level));
+				var meta = document.createElement("span");
+				meta.className = "meta";
+				meta.appendChild(document.createTextNode(e.time + " " + e.op));
+				d.appendChild(meta);
+				d.appendChild(document.createTextNode(e.message));
+				if (e.path) {
+					var p = document.createElement("div");
+					p.className = "path";
+					p.appendChild(document.createTextNode(e.path));
+					d.appendChild(p);
+				}
+				frag.appendChild(d);
+			}
+			list.appendChild(frag);
+		},
+
+		level_badge: function(level) {
+			var b = document.createElement("span");
+			b.className = "lvl " + level;
+			b.appendChild(document.createTextNode(level));
+			return b;
+		},
+
+		log_group_click: function() {
+			var m = this.getAttribute("data-msg");
+			log_group = (log_group === m) ? null : m;
+			Gui.log_query();
 		},
 
 		analysis_complete: function() {
