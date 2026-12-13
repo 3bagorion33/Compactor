@@ -13,17 +13,37 @@ pub struct ConfigFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub decimal: bool,
     pub compression: Compression,
     pub excludes: Vec<String>,
+    /// If non-empty, only files matching one of these patterns are compressed.
+    pub includes: Vec<String>,
+    /// Number of files compressed in parallel. 0 means one per logical CPU.
+    pub threads: usize,
+    /// Files whose estimated compressed/original size ratio is at or above
+    /// this are skipped as incompressible. 1.0 or more disables the estimate.
+    pub ratio_threshold: f32,
+    /// Files of this many bytes or fewer are skipped.
+    pub min_size: u64,
+    /// Files larger than this many bytes are skipped. 0 means no limit.
+    pub max_size: u64,
 }
+
+pub const DEFAULT_RATIO_THRESHOLD: f32 = 0.95;
+pub const DEFAULT_MIN_SIZE: u64 = 4096;
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             decimal: false,
             compression: Compression::default(),
+            includes: vec![],
+            threads: 0,
+            ratio_threshold: DEFAULT_RATIO_THRESHOLD,
+            min_size: DEFAULT_MIN_SIZE,
+            max_size: 0,
             excludes: vec![
                 "*:\\Windows*",
                 "*:\\System Volume Information*",
@@ -88,7 +108,8 @@ impl ConfigFile {
                     serde_json::from_slice::<Config>(&data)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
                 })
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .sanitised(),
         }
     }
 
@@ -111,17 +132,69 @@ impl ConfigFile {
     }
 
     pub fn replace(&mut self, c: Config) {
-        self.config = c;
+        self.config = c.sanitised();
     }
+}
+
+fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
+    let mut globs = GlobSetBuilder::new();
+    for glob in patterns {
+        globs.add(Glob::new(glob).map_err(|e| format!("{}: {}", glob, e))?);
+    }
+    globs.build().map_err(|e| e.to_string())
+}
+
+pub fn cpu_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
 }
 
 impl Config {
     pub fn globset(&self) -> Result<GlobSet, String> {
-        let mut globs = GlobSetBuilder::new();
-        for glob in &self.excludes {
-            globs.add(Glob::new(glob).map_err(|e| e.to_string())?);
+        build_globset(&self.excludes)
+    }
+
+    /// `None` means every file is eligible.
+    pub fn include_globset(&self) -> Result<Option<GlobSet>, String> {
+        if self.includes.is_empty() {
+            Ok(None)
+        } else {
+            build_globset(&self.includes).map(Some)
         }
-        globs.build().map_err(|e| e.to_string())
+    }
+
+    pub fn worker_threads(&self) -> usize {
+        if self.threads == 0 {
+            cpu_count()
+        } else {
+            self.threads
+        }
+        .max(1)
+        .min(64)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.globset()?;
+        self.include_globset()?;
+        Ok(())
+    }
+
+    pub fn sanitised(mut self) -> Self {
+        let clean = |v: Vec<String>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        self.excludes = clean(self.excludes);
+        self.includes = clean(self.includes);
+        if !self.ratio_threshold.is_finite() || self.ratio_threshold <= 0.0 {
+            self.ratio_threshold = DEFAULT_RATIO_THRESHOLD;
+        }
+        self.ratio_threshold = self.ratio_threshold.min(1.0);
+        self.threads = self.threads.min(64);
+        self
     }
 }
 
@@ -135,4 +208,16 @@ fn test_config() {
     assert!(gs.is_match("C:\\foo\\bar\\hmm.rar"));
     assert!(gs.is_match("C:\\Windows\\System32\\floop\\bla.txt"));
     assert!(gs.is_match("C:\\x.lz4"));
+    assert!(s.include_globset().unwrap().is_none());
+}
+
+#[test]
+fn test_old_config_loads() {
+    let c: Config =
+        serde_json::from_str(r#"{"decimal":true,"compression":"LZX","excludes":["*.foo"]}"#)
+            .unwrap();
+    assert!(c.decimal);
+    assert_eq!(c.ratio_threshold, DEFAULT_RATIO_THRESHOLD);
+    assert_eq!(c.min_size, DEFAULT_MIN_SIZE);
+    assert_eq!(c.excludes, vec!["*.foo".to_string()]);
 }

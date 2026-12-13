@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.11.0] - 2026-12-13
+
+### Added
+
+- Multithreaded compression and decompression, with a configurable thread
+  count (0 = one per logical CPU)
+- Setting for the estimated compression ratio above which files are skipped
+  as incompressible (was hard-coded at 0.95; 1.00 disables the estimate)
+- Settings for minimum and maximum file size, and optional "only compress
+  files matching" patterns
+- Exclusions page for the remembered incompressible files: search as you
+  type, remove selected, remove all found, remove non-existent, clear all
+- GitHub Actions build on windows-latest
+
+### Changed
+
+- Incompressible files are now stored as plain paths (`incompressible.txt`)
+  so they can be listed; the old hashed `incompressible.dat` is still honoured
+  and is removed by "Clear all"
+
 ## [0.10.1] - 2020-12-22
 
 ### Fixed

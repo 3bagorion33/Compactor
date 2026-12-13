@@ -10,6 +10,7 @@ mod config;
 mod console;
 mod folder;
 mod gui;
+mod pathdb;
 mod persistence;
 
 fn setup_panic() {

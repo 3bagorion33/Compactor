@@ -1,6 +1,7 @@
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::thread::{self, JoinHandle};
 
 use compresstimator::Compresstimator;
 use crossbeam_channel::{Receiver, Sender};
@@ -8,33 +9,35 @@ use filetime::FileTime;
 use fs2::FileExt;
 use winapi::um::winnt::{FILE_READ_DATA, FILE_WRITE_ATTRIBUTES};
 
-use crate::background::Background;
-use crate::background::ControlToken;
 use crate::compact::{self, Compression};
+use crate::folder::FileInfo;
+
+/// What a worker should do with each file.
+#[derive(Debug, Clone, Copy)]
+pub enum Operation {
+    /// Compress files whose estimated ratio is below `ratio_threshold`.
+    /// A threshold of 1.0 or more skips the estimate entirely.
+    Compress {
+        compression: Compression,
+        ratio_threshold: f32,
+    },
+    Decompress,
+}
 
 #[derive(Debug)]
-pub struct BackgroundCompactor {
-    compression: Option<Compression>,
-    files_in: Receiver<(PathBuf, u64)>,
-    files_out: Sender<(PathBuf, io::Result<bool>)>,
+pub struct Job {
+    pub path: PathBuf,
+    pub info: FileInfo,
 }
 
-impl BackgroundCompactor {
-    pub fn new(
-        compression: Option<Compression>,
-        files_in: Receiver<(PathBuf, u64)>,
-        files_out: Sender<(PathBuf, io::Result<bool>)>,
-    ) -> Self {
-        Self {
-            compression,
-            files_in,
-            files_out,
-        }
-    }
+#[derive(Debug)]
+pub struct JobResult {
+    pub path: PathBuf,
+    pub info: FileInfo,
+    pub result: io::Result<bool>,
 }
 
-fn handle_file(file: &PathBuf, compression: Option<Compression>) -> io::Result<bool> {
-    let est = Compresstimator::with_block_size(8192);
+fn handle_file(file: &Path, op: Operation) -> io::Result<bool> {
     let meta = std::fs::metadata(&file)?;
     let handle = std::fs::OpenOptions::new()
         .access_mode(FILE_WRITE_ATTRIBUTES | FILE_READ_DATA)
@@ -42,13 +45,25 @@ fn handle_file(file: &PathBuf, compression: Option<Compression>) -> io::Result<b
 
     handle.try_lock_exclusive()?;
 
-    let ret = match compression {
-        Some(compression) => match est.compresstimate(&handle, meta.len()) {
-            Ok(ratio) if ratio < 0.95 => compact::compress_file_handle(&handle, compression),
-            Ok(_) => Ok(false),
-            Err(e) => Err(e),
-        },
-        None => compact::uncompress_file_handle(&handle).map(|_| true),
+    let ret = match op {
+        Operation::Compress {
+            compression,
+            ratio_threshold,
+        } => {
+            if ratio_threshold >= 1.0 {
+                compact::compress_file_handle(&handle, compression)
+            } else {
+                let est = Compresstimator::with_block_size(8192);
+                match est.compresstimate(&handle, meta.len()) {
+                    Ok(ratio) if ratio < ratio_threshold => {
+                        compact::compress_file_handle(&handle, compression)
+                    }
+                    Ok(_) => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Operation::Decompress => compact::uncompress_file_handle(&handle).map(|_| true),
     };
 
     let _ = filetime::set_file_handle_times(
@@ -62,21 +77,46 @@ fn handle_file(file: &PathBuf, compression: Option<Compression>) -> io::Result<b
     ret
 }
 
-impl Background for BackgroundCompactor {
-    type Output = ();
-    type Status = ();
+/// A fixed pool of threads pulling jobs from a shared queue. Dropping the job
+/// sender makes the workers exit once the queue is drained.
+pub struct WorkerPool {
+    workers: Vec<JoinHandle<()>>,
+}
 
-    fn run(self, control: &ControlToken<Self::Status>) -> Self::Output {
-        for file in &self.files_in {
-            if control.is_cancelled_with_pause() {
-                break;
-            }
+impl WorkerPool {
+    pub fn spawn(
+        threads: usize,
+        op: Operation,
+        jobs: Receiver<Job>,
+        results: Sender<JobResult>,
+    ) -> Self {
+        let workers = (0..threads.max(1))
+            .map(|n| {
+                let jobs = jobs.clone();
+                let results = results.clone();
+                thread::Builder::new()
+                    .name(format!("compactor-worker-{}", n))
+                    .spawn(move || {
+                        for Job { path, info } in jobs.iter() {
+                            let result = std::panic::catch_unwind(|| handle_file(&path, op))
+                                .unwrap_or_else(|_| {
+                                    Err(io::Error::new(io::ErrorKind::Other, "worker panicked"))
+                                });
+                            if results.send(JobResult { path, info, result }).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .expect("spawn worker thread")
+            })
+            .collect();
 
-            let file = file.0;
-            let ret = handle_file(&file, self.compression);
-            if self.files_out.send((file, ret)).is_err() {
-                break;
-            }
+        Self { workers }
+    }
+
+    pub fn join(self) {
+        for w in self.workers {
+            let _ = w.join();
         }
     }
 }

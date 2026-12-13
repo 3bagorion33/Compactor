@@ -1,14 +1,13 @@
-use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError};
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, TryRecvError};
 use filesize::PathExt;
 
 use crate::background::BackgroundHandle;
-use crate::compression::BackgroundCompactor;
-use crate::folder::{FileKind, FolderInfo, FolderScan};
+use crate::compression::{Job, JobResult, Operation, WorkerPool};
+use crate::folder::{FileKind, FolderInfo, FolderScan, ScanRules};
 use crate::gui::{GuiRequest, GuiWrapper};
 use crate::persistence::{config, pathdb};
 
@@ -72,9 +71,17 @@ impl<T> Backend<T> {
     }
 
     fn scan_loop(&mut self, path: PathBuf) {
-        let excludes = config().read().unwrap().current().globset().expect("globs");
+        let rules = match ScanRules::from_config(&config().read().unwrap().current()) {
+            Ok(rules) => rules,
+            Err(e) => {
+                self.gui.status(format!("Settings error: {}", e), Some(0.0));
+                self.gui.stopped();
+                self.info = Some(FolderInfo::new(&path));
+                return;
+            }
+        };
 
-        let scanner = FolderScan::new(path, excludes);
+        let scanner = FolderScan::new(path, rules);
         let task = BackgroundHandle::spawn(scanner);
         let start = Instant::now();
 
@@ -132,335 +139,261 @@ impl<T> Backend<T> {
         }
     }
 
-    // Ph'nglui mglw'nafh Cthulhu R'lyeh wgah'nagl fhtagn.
     fn compress_loop(&mut self) {
-        let (send_file, send_file_rx) = bounded::<(PathBuf, u64)>(1);
-        let (recv_result_tx, recv_result) = bounded::<(PathBuf, io::Result<bool>)>(1);
+        self.process_loop(true);
+    }
 
-        let compression = Some(config().read().unwrap().current().compression);
-        let compactor = BackgroundCompactor::new(compression, send_file_rx, recv_result_tx);
-        let task = BackgroundHandle::spawn(compactor);
+    fn uncompress_loop(&mut self) {
+        self.process_loop(false);
+    }
+
+    /// Compress or decompress the current folder's files using a pool of
+    /// worker threads.
+    fn process_loop(&mut self, compress: bool) {
+        let cfg = config().read().unwrap().current();
+        let threads = cfg.worker_threads();
+        let decimal = cfg.decimal;
+
+        let op = if compress {
+            Operation::Compress {
+                compression: cfg.compression,
+                ratio_threshold: cfg.ratio_threshold,
+            }
+        } else {
+            Operation::Decompress
+        };
+        let source = if compress {
+            FileKind::Compressible
+        } else {
+            FileKind::Compressed
+        };
+        let verb = if compress { "Compacting" } else { "Expanding" };
+
+        let (job_tx, job_rx) = unbounded::<Job>();
+        let (res_tx, res_rx) = unbounded::<JobResult>();
+        let pool = WorkerPool::spawn(threads, op, job_rx, res_tx);
         let start = Instant::now();
 
         let mut folder = self.info.take().expect("fileinfo");
-        let total = folder.len(FileKind::Compressible);
-        let mut done = 0;
-
-        let mut last_update = Instant::now();
-        let mut last_write = Instant::now();
-        let mut paused = false;
-        let mut stopped = false;
-
+        let total = folder.len(source).max(1);
         let old_size = folder.physical_size;
         let compressible_size = folder.summary().compressible.physical_size;
 
-        let incompressible = pathdb();
-        let mut incompressible = incompressible.write().unwrap();
-        let _ = incompressible.load();
+        let mut done = 0usize;
+        let mut errors = 0usize;
+        let mut in_flight = 0usize;
+        let mut paused = false;
+        let mut stopped = false;
+        let mut last_name = String::new();
+        let mut last_update = Instant::now() - Duration::from_secs(1);
+        let mut last_write = Instant::now();
+        let max_in_flight = threads * 2;
+
+        let progress = |done: usize| done as f32 / total as f32;
 
         self.gui.compacting();
+        self.gui
+            .status(format!("{} with {} threads", verb, threads), Some(0.0));
 
-        self.gui.status("Compacting".to_string(), Some(0.0));
         loop {
-            while paused && !stopped {
-                self.gui
-                    .status("Paused".to_string(), Some(done as f32 / total as f32));
+            // Keep the workers fed.
+            while !paused && !stopped && in_flight < max_in_flight {
+                match folder.pop(source) {
+                    Some(fi) => {
+                        last_name = fi.path.display().to_string();
+                        let path = folder.path.join(&fi.path);
+                        if job_tx.send(Job { path, info: fi }).is_err() {
+                            stopped = true;
+                            break;
+                        }
+                        in_flight += 1;
+                    }
+                    None => break,
+                }
+            }
 
+            if in_flight == 0 && (stopped || !paused) {
+                break;
+            }
+
+            if in_flight == 0 && paused {
+                // Nothing running: block until resumed or stopped.
+                self.gui.status("Paused", Some(progress(done)));
                 self.gui.summary(folder.summary());
-
                 match self.msg.recv() {
-                    Ok(GuiRequest::Pause) => {
-                        paused = true;
-                    }
                     Ok(GuiRequest::Resume) => {
-                        self.gui
-                            .status("Compacting".to_string(), Some(done as f32 / total as f32));
-                        self.gui.resumed();
                         paused = false;
-                        last_update = Instant::now();
+                        self.gui.resumed();
+                        self.gui.status(verb, Some(progress(done)));
                     }
-                    Ok(GuiRequest::Stop) => {
-                        stopped = true;
-                        break;
-                    }
+                    Ok(GuiRequest::Stop) | Err(_) => stopped = true,
                     Ok(_) => (),
-                    Err(_) => {
-                        stopped = true;
-                        break;
+                }
+                continue;
+            }
+
+            // Collect results.
+            let mut batch = Vec::new();
+            match res_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(r) => {
+                    batch.push(r);
+                    while let Ok(r) = res_rx.try_recv() {
+                        batch.push(r);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => (),
+                Err(RecvTimeoutError::Disconnected) => {
+                    // All workers gone; nothing more will arrive.
+                    in_flight = 0;
+                    stopped = true;
+                }
+            }
+
+            for JobResult {
+                path,
+                mut info,
+                result,
+            } in batch
+            {
+                in_flight = in_flight.saturating_sub(1);
+                done += 1;
+
+                if compress {
+                    match result {
+                        Ok(true) => {
+                            info.physical_size =
+                                path.size_on_disk().unwrap_or(info.physical_size);
+
+                            // Irritatingly Windows can return success when it fails.
+                            if info.physical_size >= info.logical_size {
+                                pathdb().write().unwrap().insert(&path);
+                                folder.push(FileKind::Skipped, info);
+                            } else {
+                                folder.push(FileKind::Compressed, info);
+                            }
+                        }
+                        Ok(false) => {
+                            pathdb().write().unwrap().insert(&path);
+                            folder.push(FileKind::Skipped, info);
+                        }
+                        Err(err) => {
+                            errors += 1;
+                            self.gui.status(
+                                format!("Error: {}, {}", err, info.path.display()),
+                                Some(progress(done)),
+                            );
+                            last_update = Instant::now();
+                            folder.push(FileKind::Skipped, info);
+                        }
+                    }
+                } else {
+                    match result {
+                        Ok(_) => {
+                            info.physical_size = info.logical_size;
+                            folder.push(FileKind::Compressible, info);
+                        }
+                        Err(err) => {
+                            errors += 1;
+                            self.gui.status(
+                                format!("Error: {}, {}", err, info.path.display()),
+                                Some(progress(done)),
+                            );
+                            last_update = Instant::now();
+                            folder.push(FileKind::Skipped, info);
+                        }
                     }
                 }
             }
 
-            if stopped {
-                break;
-            }
-
-            if last_write.elapsed() > Duration::from_secs(60) {
-                let _ = incompressible.save();
+            if compress && last_write.elapsed() > Duration::from_secs(60) {
+                let _ = pathdb().write().unwrap().save();
                 last_write = Instant::now();
             }
 
-            let mut displayed = false;
-
-            if let Some(mut fi) = folder.pop(FileKind::Compressible) {
-                send_file
-                    .send((folder.path.join(&fi.path), fi.logical_size))
-                    .expect("send_file");
-
-                if !displayed && last_update.elapsed() > Duration::from_millis(50) {
-                    self.gui.status(
-                        format!("Compacting: {}", fi.path.display()),
-                        Some(done as f32 / total as f32),
-                    );
-                    last_update = Instant::now();
-                    displayed = true;
-                }
-
-                loop {
-                    if let Ok((path, result)) = recv_result.recv_timeout(Duration::from_millis(25))
-                    {
-                        done += 1;
-                        match result {
-                            Ok(true) => {
-                                fi.physical_size = path.size_on_disk().unwrap_or(fi.physical_size);
-
-                                // Irritatingly Windows can return success when it fails.
-                                if fi.physical_size == fi.logical_size {
-                                    incompressible.insert(path);
-                                    folder.push(FileKind::Skipped, fi);
-                                } else {
-                                    folder.push(FileKind::Compressed, fi);
-                                }
-                            }
-                            Ok(false) => {
-                                incompressible.insert(path);
-                                folder.push(FileKind::Skipped, fi);
-                            }
-                            Err(err) => {
-                                self.gui.status(
-                                    format!("Error: {}, {}", err, fi.path.display()),
-                                    Some(done as f32 / total as f32),
-                                );
-                                folder.push(FileKind::Skipped, fi);
-                            }
-                        }
-
-                        if last_update.elapsed() > Duration::from_millis(50) {
-                            self.gui.summary(folder.summary());
-                        }
-
-                        break;
-                    }
-
-                    if !displayed && last_update.elapsed() > Duration::from_millis(50) {
-                        self.gui.status(
-                            format!("Compacting: {}", fi.path.display()),
-                            Some(done as f32 / total as f32),
-                        );
-
-                        displayed = true;
-                    }
-
-                    match self.msg.try_recv() {
-                        Ok(GuiRequest::Pause) if !paused => {
-                            self.gui.status(
-                                format!("Pausing after {}", fi.path.display()),
-                                Some(done as f32 / total as f32),
-                            );
-                            self.gui.paused();
-                            paused = true;
-                        }
-                        Ok(GuiRequest::Resume) => {
-                            self.gui.resumed();
-                            paused = false;
-                            stopped = false;
-                        }
-                        Ok(GuiRequest::Stop) if !stopped => {
-                            self.gui.status(
-                                format!("Stopping after {}", fi.path.display()),
-                                Some(done as f32 / total as f32),
-                            );
-                            stopped = true;
-                        }
-                        Ok(_) => (),
-                        Err(_) => (),
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-
-        drop(send_file);
-        task.wait();
-
-        let _ = incompressible.save();
-
-        let new_size = folder.physical_size;
-        let decimal = config().read().unwrap().current().decimal;
-
-        let msg = format!(
-            "Compacted {} in {} files, saving {} in {:.2?}",
-            format_size(compressible_size, decimal),
-            done,
-            format_size(old_size - new_size, decimal),
-            start.elapsed()
-        );
-
-        self.gui.status(msg, Some(done as f32 / total as f32));
-        self.gui.summary(folder.summary());
-        self.gui.scanned();
-
-        self.info = Some(folder);
-    }
-
-    // Oh no, not again.
-    fn uncompress_loop(&mut self) {
-        let (send_file, send_file_rx) = bounded::<(PathBuf, u64)>(1);
-        let (recv_result_tx, recv_result) = bounded::<(PathBuf, io::Result<bool>)>(1);
-
-        let compactor = BackgroundCompactor::new(None, send_file_rx, recv_result_tx);
-        let task = BackgroundHandle::spawn(compactor);
-        let start = Instant::now();
-
-        let mut folder = self.info.take().expect("fileinfo");
-        let total = folder.len(FileKind::Compressed);
-        let mut done = 0;
-
-        let mut last_update = Instant::now();
-        let mut paused = false;
-        let mut stopped = false;
-
-        let old_size = folder.physical_size;
-
-        self.gui.compacting();
-
-        self.gui.status("Expanding".to_string(), Some(0.0));
-        loop {
-            while paused && !stopped {
-                self.gui
-                    .status("Paused".to_string(), Some(done as f32 / total as f32));
-
-                self.gui.summary(folder.summary());
-
-                match self.msg.recv() {
-                    Ok(GuiRequest::Pause) => {
+            // Handle GUI requests.
+            loop {
+                match self.msg.try_recv() {
+                    Ok(GuiRequest::Pause) if !paused => {
                         paused = true;
-                    }
-                    Ok(GuiRequest::Resume) => {
-                        self.gui
-                            .status("Expanding".to_string(), Some(done as f32 / total as f32));
-                        self.gui.resumed();
-                        paused = false;
+                        self.gui.paused();
+                        self.gui.status(
+                            format!("Pausing after {} running file(s)", in_flight),
+                            Some(progress(done)),
+                        );
                         last_update = Instant::now();
                     }
-                    Ok(GuiRequest::Stop) => {
+                    Ok(GuiRequest::Resume) if paused => {
+                        paused = false;
+                        self.gui.resumed();
+                    }
+                    Ok(GuiRequest::Stop) if !stopped => {
                         stopped = true;
-                        break;
+                        self.gui.status(
+                            format!("Stopping after {} running file(s)", in_flight),
+                            Some(progress(done)),
+                        );
+                        last_update = Instant::now();
                     }
                     Ok(_) => (),
-                    Err(_) => {
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
                         stopped = true;
                         break;
                     }
                 }
             }
 
-            if stopped {
-                break;
-            }
-
-            if last_update.elapsed() > Duration::from_millis(50) {
-                self.gui
-                    .status("Expanding".to_string(), Some(done as f32 / total as f32));
-                last_update = Instant::now();
-
+            if !paused && !stopped && last_update.elapsed() > Duration::from_millis(100) {
+                self.gui.status(
+                    format!(
+                        "{} [{}/{}, {} threads]: {}",
+                        verb, done, total, threads, last_name
+                    ),
+                    Some(progress(done)),
+                );
                 self.gui.summary(folder.summary());
-            }
-
-            if let Some(mut fi) = folder.pop(FileKind::Compressed) {
-                send_file
-                    .send((folder.path.join(&fi.path), fi.logical_size))
-                    .expect("send_file");
-
-                let mut waiting = false;
-                loop {
-                    if let Ok((_path, result)) = recv_result.recv_timeout(Duration::from_millis(25))
-                    {
-                        done += 1;
-                        match result {
-                            Ok(_) => {
-                                fi.physical_size = fi.logical_size;
-                                folder.push(FileKind::Compressible, fi);
-                            }
-                            Err(err) => {
-                                self.gui.status(
-                                    format!("Error: {}, {}", err, fi.path.display()),
-                                    Some(done as f32 / total as f32),
-                                );
-                                folder.push(FileKind::Skipped, fi);
-                            }
-                        }
-
-                        break;
-                    }
-
-                    if !waiting && last_update.elapsed() > Duration::from_millis(50) {
-                        self.gui.status(
-                            format!("Expanding: {}", fi.path.display()),
-                            Some(done as f32 / total as f32),
-                        );
-
-                        last_update = Instant::now();
-                        waiting = true;
-                    }
-
-                    match self.msg.try_recv() {
-                        Ok(GuiRequest::Pause) if !paused => {
-                            self.gui.status(
-                                format!("Pausing after {}", fi.path.display()),
-                                Some(done as f32 / total as f32),
-                            );
-                            self.gui.paused();
-                            paused = true;
-                        }
-                        Ok(GuiRequest::Resume) => {
-                            self.gui.resumed();
-                            paused = false;
-                            stopped = false;
-                        }
-                        Ok(GuiRequest::Stop) if !stopped => {
-                            self.gui.status(
-                                format!("Stopping after {}", fi.path.display()),
-                                Some(done as f32 / total as f32),
-                            );
-                            stopped = true;
-                        }
-                        Ok(_) => (),
-                        Err(_) => (),
-                    }
-                }
-            } else {
-                break;
+                last_update = Instant::now();
             }
         }
 
-        drop(send_file);
-        task.wait();
+        drop(job_tx);
+        pool.join();
+        // Anything left in the results channel after stopping (shouldn't be).
+        while let Ok(JobResult { info, .. }) = res_rx.try_recv() {
+            folder.push(FileKind::Skipped, info);
+        }
+
+        if compress {
+            let _ = pathdb().write().unwrap().save();
+        }
 
         let new_size = folder.physical_size;
+        let errors = if errors > 0 {
+            format!(", {} errors", errors)
+        } else {
+            String::new()
+        };
 
-        let msg = format!(
-            "Expanded {} files wasting {} in {:.2?}",
-            done,
-            format_size(
-                new_size - old_size,
-                config().read().unwrap().current().decimal
-            ),
-            start.elapsed()
-        );
+        let msg = if compress {
+            format!(
+                "Compacted {} in {} files, saving {} in {:.2?}{}",
+                format_size(compressible_size, decimal),
+                done,
+                format_size(old_size.saturating_sub(new_size), decimal),
+                start.elapsed(),
+                errors
+            )
+        } else {
+            format!(
+                "Expanded {} files wasting {} in {:.2?}{}",
+                done,
+                format_size(new_size.saturating_sub(old_size), decimal),
+                start.elapsed(),
+                errors
+            )
+        };
 
-        self.gui.status(msg, Some(done as f32 / total as f32));
+        self.gui.status(msg, Some(progress(done)));
         self.gui.summary(folder.summary());
         self.gui.scanned();
 

@@ -160,6 +160,26 @@ var Action = (function() {
 			external.invoke(JSON.stringify(config));
 		},
 
+		exclusions_query: function(query) {
+			external.invoke(JSON.stringify({ type: 'ExclusionsQuery', query: query }));
+		},
+
+		exclusions_remove: function(paths, query) {
+			external.invoke(JSON.stringify({ type: 'ExclusionsRemove', paths: paths, query: query }));
+		},
+
+		exclusions_remove_matching: function(query) {
+			external.invoke(JSON.stringify({ type: 'ExclusionsRemoveMatching', query: query }));
+		},
+
+		exclusions_prune: function(query) {
+			external.invoke(JSON.stringify({ type: 'ExclusionsPrune', query: query }));
+		},
+
+		exclusions_clear: function(query) {
+			external.invoke(JSON.stringify({ type: 'ExclusionsClear', query: query }));
+		},
+
 		choose_folder: function() {
 			external.invoke(JSON.stringify({ type: 'ChooseFolder' }));
 		},
@@ -205,6 +225,11 @@ var Response = (function() {
 					Gui.set_decimal(msg.decimal);
 					Gui.set_compression(msg.compression);
 					Gui.set_excludes(msg.excludes);
+					Gui.set_extended_config(msg);
+					break;
+
+				case "Exclusions":
+					Gui.set_exclusions(msg);
 					break;
 
 				case "Folder":
@@ -239,6 +264,14 @@ var Response = (function() {
 var Gui = (function() {
 	"use strict";
 
+	var exclusion_items = [];
+	var exclusion_selected = {};
+
+	var num = function(sel, def) {
+		var v = parseFloat($(sel).val());
+		return isNaN(v) ? def : v;
+	};
+
 	return {
 		boot: function() {
 			$("a[href]").on("click", function(e) {
@@ -249,11 +282,22 @@ var Gui = (function() {
 
 			$("#Button_Save").on("click", function() {
 				Action.save_config({
-				  decimal: $("#SI_Units").val() == "D",
+					decimal: $("#SI_Units").val() == "D",
 					compression: $("#Compression_Mode").val(),
-					excludes: $("#Excludes").val()
+					excludes: $("#Excludes").val(),
+					includes: $("#Includes").val(),
+					threads: Math.max(0, Math.min(64, Math.round(num("#Threads", 0)))),
+					ratio_threshold: Math.max(0.05, Math.min(1, num("#Ratio_Threshold", 0.95))),
+					min_size: Math.max(0, Math.round(num("#Min_Size", 4) * 1024)),
+					max_size: Math.max(0, Math.round(num("#Max_Size", 0) * 1024 * 1024))
 				});
 			});
+
+			var search = Util.debounce(function() {
+				Action.exclusions_query(Gui.exclusions_query());
+			}, 150);
+			$("#Exclusions_Search").on("input", search);
+			$("#Exclusions_Search").on("keyup", search);
 
 			$("#Button_Reset").on("click", function() {
 				Action.reset_config();
@@ -265,6 +309,106 @@ var Gui = (function() {
 			$("#Button_Page_" + page).addClass("active");
 			$("section.page").hide();
 			$("#" + page).show();
+
+			if (page == "Exclusions") {
+				Action.exclusions_query(Gui.exclusions_query());
+			}
+		},
+
+		exclusions_query: function() {
+			return $("#Exclusions_Search").val() || "";
+		},
+
+		exclusions_remove_selected: function() {
+			var paths = [];
+			for (var k in exclusion_selected) {
+				if (Object.prototype.hasOwnProperty.call(exclusion_selected, k)) {
+					paths.push(k);
+				}
+			}
+			if (paths.length > 0) {
+				Action.exclusions_remove(paths, Gui.exclusions_query());
+			}
+		},
+
+		set_exclusions: function(msg) {
+			exclusion_items = msg.items;
+			var still = {};
+			var nsel = 0;
+			for (var i = 0; i < exclusion_items.length; i++) {
+				if (exclusion_selected[exclusion_items[i]]) {
+					still[exclusion_items[i]] = true;
+					nsel++;
+				}
+			}
+			exclusion_selected = still;
+
+			var info = Util.format_number(msg.total, 0) + " remembered incompressible files";
+			if (Gui.exclusions_query() !== "") {
+				info += ", " + Util.format_number(msg.matched, 0) + " found";
+			}
+			if (msg.matched > msg.items.length) {
+				info += " (showing first " + Util.format_number(msg.items.length, 0) + ")";
+			}
+			if (msg.legacy > 0) {
+				info += ". Plus " + Util.format_number(msg.legacy, 0) + " entries from older versions that can only be cleared with Clear all";
+			}
+			if (msg.message) {
+				info = msg.message + ". " + info;
+			}
+			$("#Exclusions_Info").text(info + ". Click rows to select them.");
+
+			var list = document.getElementById("Exclusions_List");
+			while (list.firstChild) list.removeChild(list.firstChild);
+
+			if (exclusion_items.length === 0) {
+				var empty = document.createElement("div");
+				empty.className = "empty";
+				empty.appendChild(document.createTextNode(msg.total === 0 ? "The list is empty" : "Nothing found"));
+				list.appendChild(empty);
+			}
+
+			var frag = document.createDocumentFragment();
+			for (var j = 0; j < exclusion_items.length; j++) {
+				var row = document.createElement("div");
+				row.className = exclusion_selected[exclusion_items[j]] ? "row selected" : "row";
+				row.setAttribute("data-idx", "" + j);
+				row.title = exclusion_items[j];
+				row.appendChild(document.createTextNode(exclusion_items[j]));
+				row.onclick = Gui.toggle_exclusion_row;
+				frag.appendChild(row);
+			}
+			list.appendChild(frag);
+			Gui.update_selected_count(nsel);
+		},
+
+		toggle_exclusion_row: function() {
+			var path = exclusion_items[parseInt(this.getAttribute("data-idx"), 10)];
+			if (exclusion_selected[path]) {
+				delete exclusion_selected[path];
+				this.className = "row";
+			} else {
+				exclusion_selected[path] = true;
+				this.className = "row selected";
+			}
+			var n = 0;
+			for (var k in exclusion_selected) {
+				if (Object.prototype.hasOwnProperty.call(exclusion_selected, k)) n++;
+			}
+			Gui.update_selected_count(n);
+		},
+
+		update_selected_count: function(n) {
+			$("#Button_Excl_Remove_Selected").text("✖ Remove selected (" + n + ")");
+		},
+
+		set_extended_config: function(msg) {
+			$("#Includes").val(msg.includes);
+			$("#Threads").val(msg.threads);
+			$("#Cpu_Count").text(msg.cpus);
+			$("#Ratio_Threshold").val(Util.format_number(msg.ratio_threshold, 2));
+			$("#Min_Size").val(Math.round(msg.min_size / 1024 * 100) / 100);
+			$("#Max_Size").val(Math.round(msg.max_size / 1024 / 1024 * 100) / 100);
 		},
 
 		version: function(date, version) {

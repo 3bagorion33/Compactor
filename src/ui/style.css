@@ -206,3 +206,63 @@ ul {
 li {
   display: inline-block;
 }
+
+textarea.short {
+  height: 80px;
+}
+
+div.grid label {
+  display: inline-block;
+  width: 46%;
+  margin: 2px 4px;
+}
+
+div.grid input {
+  width: 80px;
+}
+
+p.hint {
+  color: #bbb;
+  font-size: smaller;
+  margin: 4px;
+}
+
+#Exclusions_Search {
+  width: 95%;
+}
+
+#Exclusions_Info {
+  color: #bbb;
+  font-size: smaller;
+  margin: 4px 8px;
+}
+
+#Exclusions_List {
+  margin: 4px 8px;
+  border: 1px solid black;
+  background-color: rgb(51, 51, 51);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: smaller;
+}
+
+#Exclusions_List div.row {
+  padding: 2px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+#Exclusions_List div.row:hover {
+  background-color: #444;
+}
+
+#Exclusions_List div.row.selected {
+  background-color: #8a2b2b;
+}
+
+#Exclusions_List div.empty {
+  padding: 8px;
+  color: #888;
+  text-align: center;
+}

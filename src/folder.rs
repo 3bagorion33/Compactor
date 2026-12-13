@@ -150,17 +150,45 @@ impl GroupInfo {
     }
 }
 
+/// Rules deciding which files are candidates for compression.
+#[derive(Debug, Clone)]
+pub struct ScanRules {
+    pub excludes: GlobSet,
+    pub includes: Option<GlobSet>,
+    pub min_size: u64,
+    pub max_size: u64,
+}
+
+impl ScanRules {
+    pub fn from_config(c: &crate::config::Config) -> Result<Self, String> {
+        Ok(Self {
+            excludes: c.globset()?,
+            includes: c.include_globset()?,
+            min_size: c.min_size,
+            max_size: c.max_size,
+        })
+    }
+
+    fn size_ok(&self, size: u64) -> bool {
+        size > self.min_size && (self.max_size == 0 || size <= self.max_size)
+    }
+
+    fn included(&self, path: &Path) -> bool {
+        self.includes.as_ref().map_or(true, |inc| inc.is_match(path))
+    }
+}
+
 #[derive(Debug)]
 pub struct FolderScan {
     path: PathBuf,
-    excludes: GlobSet,
+    rules: ScanRules,
 }
 
 impl FolderScan {
-    pub fn new<P: AsRef<Path>>(path: P, excludes: GlobSet) -> Self {
+    pub fn new<P: AsRef<Path>>(path: P, rules: ScanRules) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
-            excludes,
+            rules,
         }
     }
 }
@@ -170,11 +198,11 @@ impl Background for FolderScan {
     type Status = (PathBuf, FolderSummary);
 
     fn run(self, control: &ControlToken<Self::Status>) -> Self::Output {
-        let FolderScan { path, excludes } = self;
+        let FolderScan { path, rules } = self;
+        let excludes = &rules.excludes;
         let mut ds = FolderInfo::new(&path);
-        let incompressible = pathdb();
-        let mut incompressible = incompressible.write().unwrap();
-        let _ = incompressible.load();
+        let _ = pathdb().write().unwrap().load();
+        let incompressible = pathdb().read().unwrap();
 
         let mut last_status = Instant::now();
 
@@ -220,7 +248,7 @@ impl Background for FolderScan {
 
             if fi.physical_size < fi.logical_size {
                 ds.push(FileKind::Compressed, fi);
-            } else if fi.logical_size <= 4096
+            } else if !rules.size_ok(fi.logical_size)
                 || metadata.file_attributes()
                     & (FILE_ATTRIBUTE_READONLY
                         | FILE_ATTRIBUTE_SYSTEM
@@ -229,6 +257,7 @@ impl Background for FolderScan {
                     != 0
                 || incompressible.contains(entry.path())
                 || excludes.is_match(entry.path())
+                || !rules.included(entry.path())
             {
                 ds.push(FileKind::Skipped, fi);
             } else {
@@ -245,8 +274,8 @@ fn it_walks() {
     use crate::background::BackgroundHandle;
     use crate::config::Config;
 
-    let gs = Config::default().globset().unwrap();
-    let scanner = FolderScan::new("C:\\Games", gs);
+    let rules = ScanRules::from_config(&Config::default()).unwrap();
+    let scanner = FolderScan::new("C:\\Games", rules);
 
     let task = BackgroundHandle::spawn(scanner);
 
