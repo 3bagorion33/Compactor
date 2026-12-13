@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish a GitHub release (tag v<version from Cargo.toml>)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -42,12 +47,18 @@ jobs:
           path: target/release/Compactor.exe
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp target/release/Compactor.exe "Compactor-${GITHUB_REF_NAME}.exe"
-          gh release create "$GITHUB_REF_NAME" "Compactor-${GITHUB_REF_NAME}.exe" \
-            --title "Compactor $GITHUB_REF_NAME" \
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          fi
+          cp target/release/Compactor.exe "Compactor-${TAG}.exe"
+          gh release create "$TAG" "Compactor-${TAG}.exe" \
+            --target "$GITHUB_SHA" \
+            --title "Compactor $TAG" \
             --notes "Multithreaded compression, file selection settings, exclusions manager. See CHANGELOG.md."
