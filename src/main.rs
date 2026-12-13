@@ -10,9 +10,11 @@ mod config;
 mod console;
 mod folder;
 mod gui;
+mod history;
 mod log;
 mod pathdb;
 mod persistence;
+mod walk;
 
 fn setup_panic() {
     std::panic::set_hook(Box::new(|e| {

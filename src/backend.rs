@@ -7,6 +7,7 @@ use filesize::PathExt;
 
 use crate::background::BackgroundHandle;
 use crate::compression::{is_cloud_only, Job, JobResult, Operation, Outcome, WorkerPool};
+use crate::history;
 use crate::log;
 use crate::pathdb::Reason;
 use crate::folder::{FileInfo, FileKind, FolderInfo, FolderScan, ScanRules, SkipReason};
@@ -47,13 +48,35 @@ impl<T> Backend<T> {
         }
     }
 
+    fn remember_folder(path: &std::path::Path) {
+        let c = config();
+        let mut c = c.write().unwrap();
+        let mut cur = c.current();
+        cur.last_folder = Some(path.display().to_string());
+        c.replace(cur);
+        let _ = c.save();
+    }
+
     pub fn run(&mut self) {
+        // Re-open the folder used last time, ready for Analyse.
+        let last = config().read().unwrap().current().last_folder;
+        if let Some(path) = last.map(PathBuf::from).filter(|p| p.is_dir()) {
+            self.gui.folder(&path);
+            self.gui.status(
+                "Last used folder. Press Analyse to scan it, or click the folder to choose another.",
+                Some(0.0),
+            );
+            self.gui.stopped();
+            self.info = Some(FolderInfo::new(&path));
+        }
+
         loop {
             match self.msg.recv() {
                 Ok(GuiRequest::ChooseFolder) => {
                     let path = self.gui.choose_folder().recv().ok().flatten();
 
                     if let Some(path) = path {
+                        Self::remember_folder(&path);
                         self.gui.folder(&path);
                         self.scan_loop(path);
                     }
@@ -68,6 +91,9 @@ impl<T> Backend<T> {
                 }
                 Ok(GuiRequest::Decompress) if self.info.is_some() => {
                     self.uncompress_loop();
+                }
+                Ok(GuiRequest::HistoryRollback { id }) => {
+                    self.rollback(&id);
                 }
                 Ok(msg) => {
                     eprintln!("Backend: Ignored message: {:?}", msg);
@@ -168,9 +194,79 @@ impl<T> Backend<T> {
         self.process_loop(false);
     }
 
+    /// Decompress every file a past session compressed (if still compressed).
+    fn rollback(&mut self, id: &str) {
+        let session = match history::get(id) {
+            Some(s) => s,
+            None => {
+                self.gui.status("That history entry no longer exists", None);
+                return;
+            }
+        };
+
+        let question = format!(
+            "Roll back the session of {} ({} files in {})?\n\nEvery file it compressed that is still compressed will be decompressed.",
+            session.started, session.files, session.folder
+        );
+        let yes = tinyfiledialogs::message_box_yes_no(
+            "Compactor",
+            &question,
+            tinyfiledialogs::MessageBoxIcon::Question,
+            tinyfiledialogs::YesNo::No,
+        ) == tinyfiledialogs::YesNo::Yes;
+        if !yes {
+            return;
+        }
+
+        let root = PathBuf::from(&session.folder);
+        self.gui.folder(&root);
+        self.gui.status("Collecting files of this session...", None);
+
+        let mut folder = FolderInfo::new(&root);
+        let mut missing = 0usize;
+        for p in history::files(id) {
+            let md = match std::fs::metadata(&p) {
+                Ok(md) => md,
+                Err(_) => {
+                    missing += 1;
+                    continue;
+                }
+            };
+            let physical = p.size_on_disk().unwrap_or_else(|_| md.len());
+            let fi = FileInfo {
+                path: p,
+                logical_size: md.len().max(physical),
+                physical_size: physical,
+            };
+            if fi.physical_size < fi.logical_size {
+                folder.push(FileKind::Compressed, fi);
+            } else {
+                folder.push(FileKind::Compressible, fi);
+            }
+        }
+
+        log::info(
+            "rollback",
+            &root,
+            format!(
+                "Rolling back session {}: {} files still compressed, {} no longer exist",
+                session.started,
+                folder.len(FileKind::Compressed),
+                missing
+            ),
+        );
+
+        self.info = Some(folder);
+        let (done, errors) = self.process_loop(false);
+        history::mark_rolled_back(
+            id,
+            &format!("{} files decompressed, {} errors, {} missing", done, errors, missing),
+        );
+    }
+
     /// Compress or decompress the current folder's files using a pool of
     /// worker threads.
-    fn process_loop(&mut self, compress: bool) {
+    fn process_loop(&mut self, compress: bool) -> (usize, usize) {
         let cfg = config().read().unwrap().current();
         let threads = cfg.worker_threads();
         let decimal = cfg.decimal;
@@ -204,6 +300,11 @@ impl<T> Backend<T> {
 
         let mut done = 0usize;
         let mut errors = 0usize;
+        let mut recorder = if compress {
+            history::Recorder::start(&folder.path, cfg.compression.to_string())
+        } else {
+            None
+        };
         let mut in_flight = 0usize;
         let mut paused = false;
         let mut stopped = false;
@@ -303,12 +404,16 @@ impl<T> Backend<T> {
 
                 match result {
                     Ok(Outcome::Compressed) => {
+                        let before = info.physical_size;
                         info.physical_size = path.size_on_disk().unwrap_or(info.physical_size);
 
                         // Irritatingly Windows can return success when it fails.
                         if info.physical_size >= info.logical_size {
                             incompressible(&mut folder, info, Reason::NoGain);
                         } else {
+                            if let Some(r) = recorder.as_mut() {
+                                r.record(&path, before.saturating_sub(info.physical_size));
+                            }
                             folder.push(FileKind::Compressed, info);
                         }
                     }
@@ -400,8 +505,12 @@ impl<T> Backend<T> {
         if compress {
             let _ = pathdb().write().unwrap().save();
         }
+        if let Some(r) = recorder.take() {
+            r.finish();
+        }
 
         let new_size = folder.physical_size;
+        let errors_n = errors;
         let errors = if errors > 0 {
             format!(", {} errors", errors)
         } else {
@@ -433,5 +542,6 @@ impl<T> Backend<T> {
         self.gui.scanned();
 
         self.info = Some(folder);
+        (done, errors_n)
     }
 }

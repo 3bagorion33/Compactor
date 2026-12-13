@@ -3,20 +3,20 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use filesize::PathExt;
+use std::sync::Arc;
+
 use globset::GlobSet;
 use serde_derive::Serialize;
-use walkdir::WalkDir;
 use winapi::um::winnt::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
     FILE_ATTRIBUTE_TEMPORARY,
 };
 
 use crate::background::{Background, ControlToken};
-use crate::log;
 use crate::compression::CLOUD_ONLY_ATTRIBUTES;
 use crate::pathdb::Reason as IncompressibleReason;
 use crate::persistence::pathdb;
+use crate::walk::{ParallelWalk, WalkItem};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FileInfo {
@@ -261,6 +261,7 @@ pub struct ScanRules {
     pub compress_system: bool,
     pub compress_temporary: bool,
     pub recompress_lznt1: bool,
+    pub threads: usize,
 }
 
 impl ScanRules {
@@ -274,6 +275,7 @@ impl ScanRules {
             compress_system: c.compress_system,
             compress_temporary: c.compress_temporary,
             recompress_lznt1: c.recompress_lznt1,
+            threads: c.worker_threads(),
         })
     }
 
@@ -314,52 +316,40 @@ impl Background for FolderScan {
 
         let mut last_status = Instant::now();
 
-        // 1. Handle excludes separately for directories to allow pruning, while
-        //    still recording accurate sizes for files.
-        // 2. Ignore errors - consider recording them somewhere in future.
-        // 3. Only process files.
-        // 4. Grab metadata - should be infallible on Windows, it comes with the
-        //    DirEntry.
-        // 5. GetCompressedFileSizeW() or skip.
-        let walker = WalkDir::new(&path)
-            .into_iter()
-            .filter_entry(|e| e.file_type().is_file() || !excludes.is_match(e.path()))
-            .filter_map(|e| {
-                e.map_err(|e| {
-                    let p = e.path().map(Path::to_path_buf).unwrap_or_default();
-                    let msg = match e.io_error() {
-                        Some(io) => format!("Cannot read: {}", io),
-                        None => format!("Cannot read: {}", e),
-                    };
-                    log::warning("scan", &p, msg);
-                })
-                .ok()
-            })
-            .filter(|e| e.file_type().is_file())
-            .filter_map(|e| match e.metadata() {
-                Ok(md) => Some((e, md)),
-                Err(err) => {
-                    log::warning("scan", e.path(), format!("Cannot read file information: {}", err));
-                    None
-                }
-            })
-            .filter_map(|(e, md)| match e.path().size_on_disk() {
-                Ok(s) => Some((e, md, s)),
-                Err(err) => {
-                    log::warning("scan", e.path(), format!("Cannot get size on disk: {}", err));
-                    None
-                }
-            })
-            .enumerate();
+        // Directories matching the excludes are pruned; files are read by
+        // several threads at once and classified here.
+        let paused_token = control.clone();
+        let walker = ParallelWalk::new(
+            path.clone(),
+            rules.threads,
+            excludes.clone(),
+            Arc::new(move || paused_token.is_paused() && !paused_token.is_cancelled()),
+        );
 
         let mut legacy_hits: Vec<PathBuf> = Vec::new();
         let mut cancelled = false;
+        let mut count = 0usize;
 
-        for (count, (entry, metadata, physical)) in walker {
-            let shortname = entry
-                .path()
+        loop {
+            if control.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+
+            let (entry_path, metadata, physical) = match walker.recv_timeout(Duration::from_millis(50)) {
+                Ok(WalkItem::File {
+                    path,
+                    metadata,
+                    physical,
+                }) => (path, metadata, physical),
+                Ok(WalkItem::Done) => break,
+                Err(_) => continue,
+            };
+            count += 1;
+
+            let shortname = entry_path
                 .strip_prefix(&path)
-                .unwrap_or_else(|_e| entry.path())
+                .unwrap_or(&entry_path)
                 .to_path_buf();
 
             let fi = FileInfo {
@@ -368,16 +358,9 @@ impl Background for FolderScan {
                 physical_size: physical,
             };
 
-            if count % 8 == 0 {
-                if control.is_cancelled_with_pause() {
-                    cancelled = true;
-                    break;
-                }
-
-                if last_status.elapsed() >= Duration::from_millis(50) {
-                    last_status = Instant::now();
-                    control.set_status((fi.path.clone(), ds.summary()));
-                }
+            if count % 64 == 0 && last_status.elapsed() >= Duration::from_millis(50) {
+                last_status = Instant::now();
+                control.set_status((fi.path.clone(), ds.summary()));
             }
 
             let attrs = metadata.file_attributes();
@@ -407,12 +390,12 @@ impl Background for FolderScan {
                 Some(SkipReason::Temporary)
             } else if lznt1 && !rules.recompress_lznt1 {
                 Some(SkipReason::Lznt1)
-            } else if excludes.is_match(entry.path()) || !rules.included(entry.path()) {
+            } else if excludes.is_match(&entry_path) || !rules.included(&entry_path) {
                 Some(SkipReason::Pattern)
-            } else if let Some(r) = incompressible.reason_for(entry.path()) {
+            } else if let Some(r) = incompressible.reason_for(&entry_path) {
                 Some(SkipReason::Incompressible(r))
-            } else if incompressible.contains_legacy(entry.path()) {
-                legacy_hits.push(entry.path().to_path_buf());
+            } else if incompressible.contains_legacy(&entry_path) {
+                legacy_hits.push(entry_path.clone());
                 Some(SkipReason::Incompressible(IncompressibleReason::Unknown))
             } else {
                 None
@@ -425,6 +408,7 @@ impl Background for FolderScan {
             }
         }
 
+        drop(walker);
         drop(incompressible);
         if !legacy_hits.is_empty() {
             let _ = pathdb().write().unwrap().migrate(&legacy_hits);

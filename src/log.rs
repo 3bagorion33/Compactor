@@ -91,7 +91,7 @@ pub fn file_path() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn now() -> (String, String) {
+pub fn now() -> (String, String) {
     use winapi::um::minwinbase::SYSTEMTIME;
     use winapi::um::sysinfoapi::GetLocalTime;
 
@@ -103,7 +103,7 @@ fn now() -> (String, String) {
 }
 
 #[cfg(not(windows))]
-fn now() -> (String, String) {
+pub fn now() -> (String, String) {
     (String::new(), String::new())
 }
 

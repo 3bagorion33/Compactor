@@ -13,6 +13,7 @@
           <li><button id="Button_Page_Compress" class="active" onclick="Gui.page('Compress')">⌛ Compact</button></li>
           <li><button id="Button_Page_Settings" onclick="Gui.page('Settings')">☸ Settings</button></li>
           <li><button id="Button_Page_Exclusions" onclick="Gui.page('Exclusions')">⊘ Exclusions</button></li>
+          <li><button id="Button_Page_History" onclick="Gui.page('History')">↶ History</button></li>
           <li><button id="Button_Page_Logs" onclick="Gui.page('Logs')">☰ Logs <span id="Log_Badge"></span></button></li>
           <li><button id="Button_Page_About" onclick="Gui.page('About')">⌕ About</button></li>
         </ul>
@@ -152,6 +153,14 @@
 
       <div id="Exclusions_Info"></div>
       <div id="Exclusions_List"></div>
+    </section>
+
+    <section class="page" id="History" style="display: none;">
+      <p class="hint">Every Compress run is recorded with the list of files it compressed. Roll back decompresses those files again (files compressed with the old NTFS LZNT1 method before the run end up uncompressed). Files that were changed or deleted since are skipped.</p>
+      <div class="ctr">
+        <button class="analyse" onclick="Action.history_list()">⟳ Refresh</button>
+      </div>
+      <div id="History_List"></div>
     </section>
 
     <section class="page" id="Logs" style="display: none;">

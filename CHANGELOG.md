@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.11.4] - 2026-12-13
+
+### Added
+
+- Folder scanning is multithreaded (same thread setting as compression)
+- The last chosen folder is remembered and opened at start, ready for
+  Analyse; the folder dialog also starts there
+- History page: every Compress run is recorded with the files it compressed,
+  and can be rolled back (those files are decompressed again)
+
+### Changed
+
+- Incompressible entries without a recorded reason are labelled
+  "not recorded" instead of "older version"
+
 ## [0.11.3] - 2026-12-13
 
 ### Added

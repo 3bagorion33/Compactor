@@ -382,3 +382,48 @@ span.lvl.info { background-color: #3a5a7a; }
 #Log_Filter a {
   cursor: pointer;
 }
+
+#History_List {
+  margin: 4px 8px;
+}
+
+#History_List div.session {
+  border: 1px solid black;
+  background-color: rgb(51, 51, 51);
+  margin-bottom: 6px;
+  padding: 6px 8px;
+}
+
+#History_List div.session .title {
+  font-weight: bold;
+}
+
+#History_List div.session .folder {
+  font-family: Consolas, "Courier New", monospace;
+  color: #bbb;
+  word-break: break-all;
+  font-size: smaller;
+}
+
+#History_List div.session .stats {
+  color: #ddd;
+  font-size: smaller;
+  margin: 2px 0;
+}
+
+#History_List div.session .rolled {
+  color: #e69138;
+  font-size: smaller;
+}
+
+#History_List div.session button {
+  font-size: smaller;
+  padding: 3px 8px;
+}
+
+#History_List div.empty {
+  padding: 8px;
+  color: #888;
+  text-align: center;
+  border: 1px solid black;
+}

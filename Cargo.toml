@@ -1,6 +1,6 @@
 [package]
 name = "compactor"
-version = "0.11.3"
+version = "0.11.4"
 authors = ["Thomas Hurst <tom@hur.st>", "Andrey (3bagorion33)"]
 homepage = "https://github.com/3bagorion33/Compactor"
 description = "An interface to Windows 10 filesystem compression"

@@ -34,6 +34,8 @@ pub struct Config {
     pub compress_temporary: bool,
     /// Replace legacy NTFS (LZNT1) compression with WOF compression.
     pub recompress_lznt1: bool,
+    /// The folder chosen last time, opened again at start.
+    pub last_folder: Option<String>,
 }
 
 pub const DEFAULT_RATIO_THRESHOLD: f32 = 0.95;
@@ -53,6 +55,7 @@ impl Default for Config {
             compress_system: false,
             compress_temporary: false,
             recompress_lznt1: false,
+            last_folder: None,
             excludes: vec![
                 "*:\\Windows*",
                 "*:\\System Volume Information*",

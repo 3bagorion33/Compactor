@@ -22,6 +22,7 @@ pub fn init() {
         }
         *config().write().unwrap() = ConfigFile::new(dirs.config_dir().join("config.json"));
         crate::log::init(dirs.cache_dir().join("compactor.log"));
+        crate::history::init(dirs.cache_dir().join("history"));
     }
 }
 

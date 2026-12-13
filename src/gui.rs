@@ -68,6 +68,13 @@ pub enum GuiRequest {
     },
     LogClear,
     LogOpenFile,
+    HistoryList,
+    HistoryRollback {
+        id: String,
+    },
+    HistoryDelete {
+        id: String,
+    },
     ChooseFolder,
     Compress,
     Decompress,
@@ -112,6 +119,9 @@ pub enum GuiResponse {
     Log {
         log: crate::log::Query,
         limit: usize,
+    },
+    History {
+        sessions: Vec<crate::history::Session>,
     },
     Folder {
         path: PathBuf,
@@ -203,8 +213,17 @@ impl<T> GuiWrapper<T> {
     pub fn choose_folder(&self) -> Receiver<Option<PathBuf>> {
         let (tx, rx) = bounded::<Option<PathBuf>>(1);
         let _ = self.0.dispatch(move |_| {
-            let folder = known_folder(&knownfolders::FOLDERID_ProgramFiles);
-            let folder = folder.and_then(|path| path.to_str().map(str::to_string)).unwrap_or_default();
+            let last = config()
+                .read()
+                .unwrap()
+                .current()
+                .last_folder
+                .filter(|p| Path::new(p).is_dir());
+            let folder = last.unwrap_or_else(|| {
+                known_folder(&knownfolders::FOLDERID_ProgramFiles)
+                    .and_then(|path| path.to_str().map(str::to_string))
+                    .unwrap_or_default()
+            });
             let params = wfd::DialogParams {
                 options: wfd::FOS_PICKFOLDERS,
                 title: "Select a directory",
@@ -244,7 +263,7 @@ pub fn spawn_gui() {
     let mut webview = web_view::builder()
         .title("Compactor")
         .content(Content::Html(html))
-        .size(780, 700)
+        .size(860, 700)
         .resizable(true)
         .debug(true)
         .user_data(())
@@ -283,6 +302,7 @@ pub fn spawn_gui() {
                         compress_system,
                         compress_temporary,
                         recompress_lznt1,
+                        last_folder: config().read().unwrap().current().last_folder,
                     }
                     .sanitised();
 
@@ -297,7 +317,14 @@ pub fn spawn_gui() {
                     }
                 }
                 Ok(GuiRequest::ResetConfig) => {
-                    store_config(&mut webview, Config::default());
+                    let last_folder = config().read().unwrap().current().last_folder;
+                    store_config(
+                        &mut webview,
+                        Config {
+                            last_folder,
+                            ..Config::default()
+                        },
+                    );
                 }
                 Ok(GuiRequest::LogQuery { level, group, query }) => {
                     let handle = webview.handle();
@@ -306,6 +333,25 @@ pub fn spawn_gui() {
                         GuiWrapper(handle).send(&GuiResponse::Log {
                             log,
                             limit: LOG_LIMIT,
+                        });
+                    });
+                }
+                Ok(GuiRequest::HistoryList) => {
+                    let handle = webview.handle();
+                    std::thread::spawn(move || {
+                        GuiWrapper(handle).send(&GuiResponse::History {
+                            sessions: crate::history::list(),
+                        });
+                    });
+                }
+                Ok(GuiRequest::HistoryDelete { id }) => {
+                    let handle = webview.handle();
+                    std::thread::spawn(move || {
+                        if confirm("Delete this history entry? The files stay as they are; you just won't be able to roll this session back.") {
+                            crate::history::delete(&id);
+                        }
+                        GuiWrapper(handle).send(&GuiResponse::History {
+                            sessions: crate::history::list(),
                         });
                     });
                 }

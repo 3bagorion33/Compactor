@@ -184,6 +184,18 @@ var Action = (function() {
 			external.invoke(JSON.stringify({ type: 'LogQuery', level: level, group: group, query: query }));
 		},
 
+		history_list: function() {
+			external.invoke(JSON.stringify({ type: 'HistoryList' }));
+		},
+
+		history_rollback: function(id) {
+			external.invoke(JSON.stringify({ type: 'HistoryRollback', id: id }));
+		},
+
+		history_delete: function(id) {
+			external.invoke(JSON.stringify({ type: 'HistoryDelete', id: id }));
+		},
+
 		log_clear: function() {
 			external.invoke(JSON.stringify({ type: 'LogClear' }));
 		},
@@ -248,6 +260,10 @@ var Response = (function() {
 					Gui.set_log(msg);
 					break;
 
+				case "History":
+					Gui.set_history(msg.sessions);
+					break;
+
 				case "Folder":
 					Gui.set_folder(msg.path);
 					break;
@@ -289,7 +305,7 @@ var Gui = (function() {
 		estimate: "estimate",
 		not_beneficial: "not beneficial",
 		no_gain: "no reduction",
-		unknown: "older version"
+		unknown: "not recorded"
 	};
 
 	var num = function(sel, def) {
@@ -352,6 +368,9 @@ var Gui = (function() {
 			}
 			if (page == "Logs") {
 				Gui.log_query();
+			}
+			if (page == "History") {
+				Action.history_list();
 			}
 		},
 
@@ -630,6 +649,63 @@ var Gui = (function() {
 					if (r.lznt1) detail.push("LZNT1 " + n(r.lznt1));
 				}
 				$(row).find(".detail").text(detail.length ? "(" + detail.join(", ") + ")" : "");
+			}
+		},
+
+		// ---- History page ----
+
+		set_history: function(sessions) {
+			var list = document.getElementById("History_List");
+			while (list.firstChild) list.removeChild(list.firstChild);
+
+			if (sessions.length === 0) {
+				var empty = document.createElement("div");
+				empty.className = "empty";
+				empty.appendChild(document.createTextNode("No compression sessions recorded yet"));
+				list.appendChild(empty);
+				return;
+			}
+
+			var div = function(cls, text) {
+				var d = document.createElement("div");
+				d.className = cls;
+				d.appendChild(document.createTextNode(text));
+				return d;
+			};
+
+			for (var i = 0; i < sessions.length; i++) {
+				var s = sessions[i];
+				var box = document.createElement("div");
+				box.className = "session";
+
+				var title = s.started + (s.finished ? " – " + s.finished.split(" ")[1] : " (interrupted)") + "  ·  " + s.compression;
+				box.appendChild(div("title", title));
+				box.appendChild(div("folder", s.folder));
+				box.appendChild(div("stats", Util.format_number(s.files, 0) + " files compressed, " + Util.bytes_to_human(s.saved) + " saved"));
+				if (s.rolled_back) {
+					box.appendChild(div("rolled", "Rolled back " + s.rolled_back));
+				}
+
+				var rb = document.createElement("button");
+				rb.className = "decompress";
+				rb.appendChild(document.createTextNode(s.rolled_back ? "↶ Roll back again" : "↶ Roll back"));
+				rb.setAttribute("data-id", s.id);
+				rb.onclick = function() {
+					Gui.page("Compress");
+					Action.history_rollback(this.getAttribute("data-id"));
+				};
+				box.appendChild(rb);
+
+				var del = document.createElement("button");
+				del.className = "stop";
+				del.appendChild(document.createTextNode("✖ Delete entry"));
+				del.setAttribute("data-id", s.id);
+				del.onclick = function() {
+					Action.history_delete(this.getAttribute("data-id"));
+				};
+				box.appendChild(del);
+
+				list.appendChild(box);
 			}
 		},
 
