@@ -197,7 +197,8 @@ impl<T> Backend<T> {
         let start = Instant::now();
 
         let mut folder = self.info.take().expect("fileinfo");
-        let total = folder.len(source).max(1);
+        let queued = folder.len(source);
+        let total = queued.max(1);
         let old_size = folder.physical_size;
         let compressible_size = folder.summary().compressible.physical_size;
 
@@ -222,7 +223,7 @@ impl<T> Backend<T> {
             format!(
                 "{} started: {} files, {} threads{}",
                 verb,
-                folder.len(source),
+                queued,
                 threads,
                 if compress {
                     format!(", {}, ratio threshold {:.2}", cfg.compression, cfg.ratio_threshold)
