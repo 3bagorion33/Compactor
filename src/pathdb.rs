@@ -53,10 +53,10 @@ impl PathDb {
         self.loaded = true;
 
         if let Some(legacy) = &self.legacy_backing {
-            self.legacy_count = std::fs::metadata(legacy).map(|m| m.len() / 16).unwrap_or(0);
-            if self.legacy_count > 0 {
+            if std::fs::metadata(legacy).map(|m| m.len() > 0).unwrap_or(false) {
                 let _ = self.legacy.load();
             }
+            self.legacy_count = self.legacy.len() as u64;
         }
 
         let path = match &self.backing {
@@ -120,8 +120,38 @@ impl PathDb {
 
     pub fn contains<P: AsRef<Path>>(&self, path: P) -> bool {
         let path = path.as_ref();
-        self.paths.contains_key(&key_for(&path.to_string_lossy()))
-            || (self.legacy_count > 0 && self.legacy.contains(path))
+        self.contains_listed(path) || self.contains_legacy(path)
+    }
+
+    pub fn contains_listed<P: AsRef<Path>>(&self, path: P) -> bool {
+        self.paths
+            .contains_key(&key_for(&path.as_ref().to_string_lossy()))
+    }
+
+    /// Only in the hashed list from older versions.
+    pub fn contains_legacy<P: AsRef<Path>>(&self, path: P) -> bool {
+        self.legacy_count > 0 && self.legacy.contains(path.as_ref())
+    }
+
+    pub fn legacy_count(&self) -> u64 {
+        self.legacy_count
+    }
+
+    /// Move paths found in the legacy hashed list into the readable list.
+    pub fn migrate(&mut self, paths: &[PathBuf]) -> io::Result<usize> {
+        let mut moved = 0;
+        for p in paths {
+            if self.legacy.remove(p.as_path()) {
+                moved += 1;
+            }
+            self.insert(p);
+        }
+        if moved > 0 {
+            self.legacy_count = self.legacy.len() as u64;
+            self.save()?;
+            self.legacy.rewrite()?;
+        }
+        Ok(moved)
     }
 
     #[allow(dead_code)]
@@ -167,10 +197,18 @@ impl PathDb {
 
     pub fn remove_paths(&mut self, paths: &[String]) -> usize {
         let mut removed = 0;
+        let mut legacy_changed = false;
         for p in paths {
             if self.paths.remove(&key_for(p)).is_some() {
                 removed += 1;
             }
+            if self.legacy_count > 0 && self.legacy.remove(Path::new(p)) {
+                legacy_changed = true;
+            }
+        }
+        if legacy_changed {
+            self.legacy_count = self.legacy.len() as u64;
+            let _ = self.legacy.rewrite();
         }
         if removed > 0 {
             self.dirty = true;
@@ -231,4 +269,33 @@ fn pathdb_roundtrip() {
     assert_eq!(db2.query("foo PAK", 10).matched, 1);
     assert_eq!(db2.remove_matching("games"), 2);
     assert_eq!(db2.len(), 0);
+}
+
+#[test]
+fn pathdb_migrates_legacy() {
+    let dir = tempdir::TempDir::new("pathdb-legacy").unwrap();
+    let legacy = dir.path().join("legacy.dat");
+    {
+        let mut hf = HashFilter::open(&legacy);
+        hf.insert(PathBuf::from("C:\\a\\one.bin"));
+        hf.insert(PathBuf::from("C:\\a\\two.bin"));
+        hf.save().unwrap();
+    }
+
+    let mut db = PathDb::default();
+    db.set_backing(dir.path().join("list.txt"), &legacy);
+    db.load().unwrap();
+    assert_eq!(db.legacy_count(), 2);
+    assert!(db.contains_legacy(Path::new("C:\\a\\one.bin")));
+    assert_eq!(db.migrate(&[PathBuf::from("C:\\a\\one.bin")]).unwrap(), 1);
+    assert_eq!(db.legacy_count(), 1);
+    assert!(db.contains_listed("C:\\a\\one.bin"));
+
+    let mut db2 = PathDb::default();
+    db2.set_backing(dir.path().join("list.txt"), &legacy);
+    db2.load().unwrap();
+    assert_eq!(db2.legacy_count(), 1);
+    assert_eq!(db2.len(), 1);
+    assert!(!db2.contains_legacy(Path::new("C:\\a\\one.bin")));
+    assert!(db2.contains_legacy(Path::new("C:\\a\\two.bin")));
 }

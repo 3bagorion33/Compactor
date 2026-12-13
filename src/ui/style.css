@@ -266,3 +266,9 @@ p.hint {
   color: #888;
   text-align: center;
 }
+
+#Analysis div.why {
+  color: #bbb;
+  font-size: smaller;
+  padding-left: 28px;
+}

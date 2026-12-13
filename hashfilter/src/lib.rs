@@ -105,6 +105,55 @@ impl HashFilter {
         false
     }
 
+    pub fn remove<H: Hash>(&mut self, data: H) -> bool {
+        let key = Self::key_for(data);
+        self.pending.retain(|k| *k != key);
+        self.filter.remove(&key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.filter.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.filter.is_empty()
+    }
+
+    /// Replace the backing file with the current contents of the filter.
+    /// An empty filter deletes the file.
+    pub fn rewrite(&mut self) -> io::Result<()> {
+        let path = match &self.path {
+            Some(path) => path.clone(),
+            None => return Ok(()),
+        };
+
+        self.pending.clear();
+
+        if self.filter.is_empty() {
+            self.last_offset = 0;
+            return match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(ref e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
+
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        file.lock_exclusive()?;
+        let mut out = BufWriter::new(file);
+        for key in &self.filter {
+            out.write_all(&key.to_le_bytes())?;
+        }
+        let file = out.into_inner()?;
+        file.sync_all()?;
+        self.last_offset = self.filter.len() as u64 * 16;
+        Ok(())
+    }
+
     pub fn contains<H: Hash>(&self, data: H) -> bool {
         self.filter.contains(&Self::key_for(data))
     }

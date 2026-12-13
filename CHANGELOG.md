@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.11.1] - 2026-12-13
+
+### Fixed
+
+- Incompressible files remembered by older versions (hashed
+  `incompressible.dat`) did not appear on the Exclusions page. They are now
+  moved into the readable list as soon as their folder is scanned, and
+  removing them there really makes them compressible again.
+
+### Changed
+
+- The main window shows why files are excluded: patterns, size,
+  system/read-only/temporary attributes, incompressible list, errors
+- About page and crash reports point to github.com/3bagorion33/Compactor;
+  Andrey (3bagorion33) added as co-author
+
 ## [0.11.0] - 2026-12-13
 
 ### Added

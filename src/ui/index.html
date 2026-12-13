@@ -53,6 +53,7 @@
           <div class="compressed"><span class="box">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span id="Compressed_Size">0 B</span> in <span id="File_Count_Compressed">0</span> compressed</div>
           <div class="compressible"><span class="box">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span id="Compressible_Size">0 B</span> in <span id="File_Count_Compressible">0</span> compressible</div>
           <div class="excluded"><span class="box">&nbsp;&nbsp;&nbsp;&nbsp;</span> <span id="Skipped_Size">0 B</span> in <span id="File_Count_Skipped">0</span> excluded</div>
+          <div class="why" id="Skip_Reasons"></div>
         </div>
 
         <div id="File_Count_Breakdown">
@@ -135,7 +136,7 @@
 
       <p><strong>You have backups, right?</strong></p>
 
-      <p>Problem reports: <a href="https://github.com/Freaky/Compactor">https://github.com/Freaky/Compactor</a>.</p>
+      <p>Problem reports: <a href="https://github.com/3bagorion33/Compactor">https://github.com/3bagorion33/Compactor</a>.</p>
 
       <hr>
 
@@ -147,7 +148,12 @@
       tool periodically is a good idea.</p>
 
       <p>Written in <a href="https://www.rust-lang.org/">Rust</a> (mostly) by
-      <a href="https://hur.st/">Thomas Hurst</a>.</p>
+      <a href="https://hur.st/">Thomas Hurst</a> and
+      <a href="https://github.com/3bagorion33">Andrey (3bagorion33)</a>.</p>
+
+      <p>Version 0.11 (multithreading, file selection settings, exclusions
+      manager) by Andrey, based on the original
+      <a href="https://github.com/Freaky/Compactor">Freaky/Compactor</a>.</p>
 
       <p>GUI provided by <a
       href="https://crates.io/crates/web-view">web-view</a>. Welcome to the

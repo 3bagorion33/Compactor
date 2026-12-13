@@ -351,7 +351,7 @@ var Gui = (function() {
 				info += " (showing first " + Util.format_number(msg.items.length, 0) + ")";
 			}
 			if (msg.legacy > 0) {
-				info += ". Plus " + Util.format_number(msg.legacy, 0) + " entries from older versions that can only be cleared with Clear all";
+				info += ". Plus " + Util.format_number(msg.legacy, 0) + " hashed entries from older versions: they move into this list when their folder is scanned (Analyse), Clear all removes them too";
 			}
 			if (msg.message) {
 				info = msg.message + ". " + info;
@@ -520,7 +520,8 @@ var Gui = (function() {
 				physical_size: 0,
 				compressed: {count: 0, logical_size: 0, physical_size: 0},
 				compressible: {count: 0, logical_size: 0, physical_size: 0},
-				skipped: {count: 0, logical_size: 0, physical_size: 0}
+				skipped: {count: 0, logical_size: 0, physical_size: 0},
+				skip_reasons: {pattern: 0, size: 0, attributes: 0, incompressible: 0, error: 0}
 			});
 		},
 
@@ -550,6 +551,17 @@ var Gui = (function() {
 			$("#File_Count_Compressed").text(Util.format_number(data.compressed.count, 0));
 			$("#File_Count_Compressible").text(Util.format_number(data.compressible.count, 0));
 			$("#File_Count_Skipped").text(Util.format_number(data.skipped.count, 0));
+
+			var r = data.skip_reasons;
+			var parts = [];
+			if (r) {
+				if (r.pattern) parts.push("by patterns: " + Util.format_number(r.pattern, 0));
+				if (r.size) parts.push("by size: " + Util.format_number(r.size, 0));
+				if (r.attributes) parts.push("system/read-only/temporary: " + Util.format_number(r.attributes, 0));
+				if (r.incompressible) parts.push("incompressible list: " + Util.format_number(r.incompressible, 0));
+				if (r.error) parts.push("errors: " + Util.format_number(r.error, 0));
+			}
+			$("#Skip_Reasons").text(parts.length ? "(" + parts.join(", ") + ")" : "");
 		},
 
 		analysis_complete: function() {

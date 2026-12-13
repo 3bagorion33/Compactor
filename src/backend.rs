@@ -7,7 +7,7 @@ use filesize::PathExt;
 
 use crate::background::BackgroundHandle;
 use crate::compression::{Job, JobResult, Operation, WorkerPool};
-use crate::folder::{FileKind, FolderInfo, FolderScan, ScanRules};
+use crate::folder::{FileKind, FolderInfo, FolderScan, ScanRules, SkipReason};
 use crate::gui::{GuiRequest, GuiWrapper};
 use crate::persistence::{config, pathdb};
 
@@ -267,14 +267,14 @@ impl<T> Backend<T> {
                             // Irritatingly Windows can return success when it fails.
                             if info.physical_size >= info.logical_size {
                                 pathdb().write().unwrap().insert(&path);
-                                folder.push(FileKind::Skipped, info);
+                                folder.skip(SkipReason::Incompressible, info);
                             } else {
                                 folder.push(FileKind::Compressed, info);
                             }
                         }
                         Ok(false) => {
                             pathdb().write().unwrap().insert(&path);
-                            folder.push(FileKind::Skipped, info);
+                            folder.skip(SkipReason::Incompressible, info);
                         }
                         Err(err) => {
                             errors += 1;
@@ -283,7 +283,7 @@ impl<T> Backend<T> {
                                 Some(progress(done)),
                             );
                             last_update = Instant::now();
-                            folder.push(FileKind::Skipped, info);
+                            folder.skip(SkipReason::Error, info);
                         }
                     }
                 } else {
@@ -299,7 +299,7 @@ impl<T> Backend<T> {
                                 Some(progress(done)),
                             );
                             last_update = Instant::now();
-                            folder.push(FileKind::Skipped, info);
+                            folder.skip(SkipReason::Error, info);
                         }
                     }
                 }
@@ -360,7 +360,7 @@ impl<T> Backend<T> {
         pool.join();
         // Anything left in the results channel after stopping (shouldn't be).
         while let Ok(JobResult { info, .. }) = res_rx.try_recv() {
-            folder.push(FileKind::Skipped, info);
+            folder.skip(SkipReason::Error, info);
         }
 
         if compress {

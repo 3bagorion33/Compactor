@@ -37,6 +37,38 @@ pub struct FolderInfo {
     pub compressible: GroupInfo,
     pub compressed: GroupInfo,
     pub skipped: GroupInfo,
+    pub skip_reasons: SkipReasons,
+}
+
+/// Why files ended up in the "excluded" group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    Pattern,
+    Size,
+    Attributes,
+    Incompressible,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SkipReasons {
+    pub pattern: usize,
+    pub size: usize,
+    pub attributes: usize,
+    pub incompressible: usize,
+    pub error: usize,
+}
+
+impl SkipReasons {
+    fn add(&mut self, reason: SkipReason) {
+        match reason {
+            SkipReason::Pattern => self.pattern += 1,
+            SkipReason::Size => self.size += 1,
+            SkipReason::Attributes => self.attributes += 1,
+            SkipReason::Incompressible => self.incompressible += 1,
+            SkipReason::Error => self.error += 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -46,6 +78,7 @@ pub struct FolderSummary {
     pub compressible: GroupSummary,
     pub compressed: GroupSummary,
     pub skipped: GroupSummary,
+    pub skip_reasons: SkipReasons,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -71,6 +104,7 @@ impl FolderInfo {
             compressible: GroupInfo::default(),
             compressed: GroupInfo::default(),
             skipped: GroupInfo::default(),
+            skip_reasons: SkipReasons::default(),
         }
     }
 
@@ -81,6 +115,7 @@ impl FolderInfo {
             compressible: self.compressible.summary(),
             compressed: self.compressed.summary(),
             skipped: self.skipped.summary(),
+            skip_reasons: self.skip_reasons.clone(),
         }
     }
 
@@ -107,6 +142,12 @@ impl FolderInfo {
         } else {
             None
         }
+    }
+
+    /// Add a file to the skipped group, recording why.
+    pub fn skip(&mut self, reason: SkipReason, fi: FileInfo) {
+        self.skip_reasons.add(reason);
+        self.push(FileKind::Skipped, fi);
     }
 
     pub fn push(&mut self, kind: FileKind, fi: FileInfo) {
@@ -222,6 +263,9 @@ impl Background for FolderScan {
             .filter_map(|(e, md)| e.path().size_on_disk().map(|s| (e, md, s)).ok())
             .enumerate();
 
+        let mut legacy_hits: Vec<PathBuf> = Vec::new();
+        let mut cancelled = false;
+
         for (count, (entry, metadata, physical)) in walker {
             let shortname = entry
                 .path()
@@ -237,7 +281,8 @@ impl Background for FolderScan {
 
             if count % 8 == 0 {
                 if control.is_cancelled_with_pause() {
-                    return Err(ds);
+                    cancelled = true;
+                    break;
                 }
 
                 if last_status.elapsed() >= Duration::from_millis(50) {
@@ -246,23 +291,43 @@ impl Background for FolderScan {
                 }
             }
 
-            if fi.physical_size < fi.logical_size {
-                ds.push(FileKind::Compressed, fi);
-            } else if !rules.size_ok(fi.logical_size)
-                || metadata.file_attributes()
-                    & (FILE_ATTRIBUTE_READONLY
-                        | FILE_ATTRIBUTE_SYSTEM
-                        | FILE_ATTRIBUTE_TEMPORARY
-                        | FILE_ATTRIBUTE_COMPRESSED)
-                    != 0
-                || incompressible.contains(entry.path())
-                || excludes.is_match(entry.path())
-                || !rules.included(entry.path())
+            let reason = if fi.physical_size < fi.logical_size {
+                None
+            } else if !rules.size_ok(fi.logical_size) {
+                Some(SkipReason::Size)
+            } else if metadata.file_attributes()
+                & (FILE_ATTRIBUTE_READONLY
+                    | FILE_ATTRIBUTE_SYSTEM
+                    | FILE_ATTRIBUTE_TEMPORARY
+                    | FILE_ATTRIBUTE_COMPRESSED)
+                != 0
             {
-                ds.push(FileKind::Skipped, fi);
+                Some(SkipReason::Attributes)
+            } else if excludes.is_match(entry.path()) || !rules.included(entry.path()) {
+                Some(SkipReason::Pattern)
+            } else if incompressible.contains_listed(entry.path()) {
+                Some(SkipReason::Incompressible)
+            } else if incompressible.contains_legacy(entry.path()) {
+                legacy_hits.push(entry.path().to_path_buf());
+                Some(SkipReason::Incompressible)
             } else {
-                ds.push(FileKind::Compressible, fi);
+                None
+            };
+
+            match reason {
+                _ if fi.physical_size < fi.logical_size => ds.push(FileKind::Compressed, fi),
+                Some(reason) => ds.skip(reason, fi),
+                None => ds.push(FileKind::Compressible, fi),
             }
+        }
+
+        drop(incompressible);
+        if !legacy_hits.is_empty() {
+            let _ = pathdb().write().unwrap().migrate(&legacy_hits);
+        }
+
+        if cancelled {
+            return Err(ds);
         }
 
         Ok(ds)
