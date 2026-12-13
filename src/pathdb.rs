@@ -124,6 +124,7 @@ impl PathDb {
             || (self.legacy_count > 0 && self.legacy.contains(path))
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.paths.len()
     }

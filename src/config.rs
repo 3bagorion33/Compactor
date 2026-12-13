@@ -214,7 +214,7 @@ fn test_config() {
 #[test]
 fn test_old_config_loads() {
     let c: Config =
-        serde_json::from_str(r#"{"decimal":true,"compression":"LZX","excludes":["*.foo"]}"#)
+        serde_json::from_str(r#"{"decimal":true,"compression":"Lzx","excludes":["*.foo"]}"#)
             .unwrap();
     assert!(c.decimal);
     assert_eq!(c.ratio_threshold, DEFAULT_RATIO_THRESHOLD);
