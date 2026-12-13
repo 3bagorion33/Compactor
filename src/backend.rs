@@ -6,7 +6,7 @@ use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, TryRecvError};
 use filesize::PathExt;
 
 use crate::background::BackgroundHandle;
-use crate::compression::{Job, JobResult, Operation, WorkerPool};
+use crate::compression::{is_cloud_only, Job, JobResult, Operation, WorkerPool};
 use crate::folder::{FileKind, FolderInfo, FolderScan, ScanRules, SkipReason};
 use crate::gui::{GuiRequest, GuiWrapper};
 use crate::persistence::{config, pathdb};
@@ -276,6 +276,9 @@ impl<T> Backend<T> {
                             pathdb().write().unwrap().insert(&path);
                             folder.skip(SkipReason::Incompressible, info);
                         }
+                        Err(ref err) if is_cloud_only(err) => {
+                            folder.skip(SkipReason::Cloud, info);
+                        }
                         Err(err) => {
                             errors += 1;
                             self.gui.status(
@@ -291,6 +294,9 @@ impl<T> Backend<T> {
                         Ok(_) => {
                             info.physical_size = info.logical_size;
                             folder.push(FileKind::Compressible, info);
+                        }
+                        Err(ref err) if is_cloud_only(err) => {
+                            folder.skip(SkipReason::Cloud, info);
                         }
                         Err(err) => {
                             errors += 1;

@@ -13,6 +13,7 @@ use winapi::um::winnt::{
 };
 
 use crate::background::{Background, ControlToken};
+use crate::compression::CLOUD_ONLY_ATTRIBUTES;
 use crate::persistence::pathdb;
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +52,7 @@ pub enum SkipReason {
     Temporary,
     Lznt1,
     Incompressible,
+    Cloud,
     Error,
 }
 
@@ -64,6 +66,7 @@ pub struct SkipReasons {
     pub temporary: usize,
     pub lznt1: usize,
     pub incompressible: usize,
+    pub cloud: usize,
     pub error: usize,
 }
 
@@ -78,6 +81,7 @@ impl SkipReasons {
             SkipReason::Temporary => self.temporary += 1,
             SkipReason::Lznt1 => self.lznt1 += 1,
             SkipReason::Incompressible => self.incompressible += 1,
+            SkipReason::Cloud => self.cloud += 1,
             SkipReason::Error => self.error += 1,
         }
     }
@@ -313,11 +317,18 @@ impl Background for FolderScan {
 
             let attrs = metadata.file_attributes();
             let lznt1 = attrs & FILE_ATTRIBUTE_COMPRESSED != 0;
+            // Online-only cloud placeholders (OneDrive etc.) have no local
+            // data; they must not be opened, or they'd be downloaded.
+            let cloud = attrs & CLOUD_ONLY_ATTRIBUTES != 0;
             // NTFS-compressed files also have physical < logical; with
             // recompression on, they're candidates like any other file.
-            let already = fi.physical_size < fi.logical_size && !(lznt1 && rules.recompress_lznt1);
+            let already = !cloud
+                && fi.physical_size < fi.logical_size
+                && !(lznt1 && rules.recompress_lznt1);
 
-            let reason = if already {
+            let reason = if cloud {
+                Some(SkipReason::Cloud)
+            } else if already {
                 None
             } else if fi.logical_size == 0 {
                 Some(SkipReason::Empty)

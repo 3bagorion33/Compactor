@@ -8,6 +8,8 @@
   afterwards), compress system files, compress temporary files, and repack
   old NTFS (LZNT1) compression into WOF compression
 - Decompress also removes old NTFS (LZNT1) compression
+- OneDrive and other cloud files that are online-only are never opened, so
+  they are not downloaded; files that are on the disk are compressed as usual
 
 ### Changed
 

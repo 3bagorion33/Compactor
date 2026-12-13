@@ -529,7 +529,7 @@ var Gui = (function() {
 				compressed: {count: 0, logical_size: 0, physical_size: 0},
 				compressible: {count: 0, logical_size: 0, physical_size: 0},
 				skipped: {count: 0, logical_size: 0, physical_size: 0},
-				skip_reasons: {pattern: 0, empty: 0, size: 0, readonly: 0, system: 0, temporary: 0, lznt1: 0, incompressible: 0, error: 0}
+				skip_reasons: {pattern: 0, empty: 0, size: 0, readonly: 0, system: 0, temporary: 0, lznt1: 0, incompressible: 0, cloud: 0, error: 0}
 			});
 		},
 
@@ -571,6 +571,7 @@ var Gui = (function() {
 				if (r.temporary) parts.push("temporary: " + Util.format_number(r.temporary, 0));
 				if (r.lznt1) parts.push("NTFS LZNT1: " + Util.format_number(r.lznt1, 0));
 				if (r.incompressible) parts.push("incompressible list: " + Util.format_number(r.incompressible, 0));
+				if (r.cloud) parts.push("online-only (not downloaded): " + Util.format_number(r.cloud, 0));
 				if (r.error) parts.push("errors: " + Util.format_number(r.error, 0));
 			}
 			$("#Skip_Reasons").text(parts.length ? "(" + parts.join(", ") + ")" : "");
