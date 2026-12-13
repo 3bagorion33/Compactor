@@ -272,3 +272,8 @@ p.hint {
   font-size: smaller;
   padding-left: 28px;
 }
+
+div.grid.checks input {
+  width: auto;
+  vertical-align: middle;
+}

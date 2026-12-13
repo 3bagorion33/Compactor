@@ -319,6 +319,35 @@ pub fn compress_file_handle(
     }
 }
 
+/// Remove legacy NTFS (LZNT1) compression from a file. The handle needs
+/// FILE_READ_DATA | FILE_WRITE_DATA access.
+pub fn ntfs_uncompress_file_handle(file: &std::fs::File) -> std::io::Result<()> {
+    use winapi::um::winioctl::FSCTL_SET_COMPRESSION;
+    use winapi::um::winnt::COMPRESSION_FORMAT_NONE;
+
+    let mut format: u16 = COMPRESSION_FORMAT_NONE;
+    let mut bytes_returned: DWORD = 0;
+
+    let ret = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as HANDLE,
+            FSCTL_SET_COMPRESSION,
+            &mut format as *mut _ as PVOID,
+            std::mem::size_of::<u16>() as DWORD,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if ret == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn uncompress_file<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
     let file = std::fs::File::open(path)?;
     uncompress_file_handle(&file)

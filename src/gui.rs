@@ -34,6 +34,14 @@ pub enum GuiRequest {
         min_size: u64,
         #[serde(default)]
         max_size: u64,
+        #[serde(default)]
+        compress_readonly: bool,
+        #[serde(default)]
+        compress_system: bool,
+        #[serde(default)]
+        compress_temporary: bool,
+        #[serde(default)]
+        recompress_lznt1: bool,
     },
     ResetConfig,
     ExclusionsQuery {
@@ -80,6 +88,10 @@ pub enum GuiResponse {
         ratio_threshold: f32,
         min_size: u64,
         max_size: u64,
+        compress_readonly: bool,
+        compress_system: bool,
+        compress_temporary: bool,
+        recompress_lznt1: bool,
     },
     Exclusions {
         total: usize,
@@ -238,6 +250,10 @@ pub fn spawn_gui() {
                     ratio_threshold,
                     min_size,
                     max_size,
+                    compress_readonly,
+                    compress_system,
+                    compress_temporary,
+                    recompress_lznt1,
                 }) => {
                     let lines = |s: &str| -> Vec<String> {
                         s.split('\n').map(|l| l.trim().to_owned()).collect()
@@ -251,6 +267,10 @@ pub fn spawn_gui() {
                         ratio_threshold,
                         min_size,
                         max_size,
+                        compress_readonly,
+                        compress_system,
+                        compress_temporary,
+                        recompress_lznt1,
                     }
                     .sanitised();
 
@@ -403,6 +423,10 @@ fn config_response(s: &Config) -> GuiResponse {
         ratio_threshold: s.ratio_threshold,
         min_size: s.min_size,
         max_size: s.max_size,
+        compress_readonly: s.compress_readonly,
+        compress_system: s.compress_system,
+        compress_temporary: s.compress_temporary,
+        recompress_lznt1: s.recompress_lznt1,
     }
 }
 

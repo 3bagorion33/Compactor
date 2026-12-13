@@ -94,6 +94,13 @@
           <input type="number" id="Threads" min="0" max="64" step="1" value="0"></label>
       </div>
 
+      <div class="grid checks">
+        <label title="The read-only attribute is removed for the moment of compression and then restored."><input type="checkbox" id="Compress_Readonly"> Compress read-only files</label>
+        <label title="Careful: compressing files the system needs before WOF is loaded (boot files etc.) can make Windows unbootable."><input type="checkbox" id="Compress_System"> Compress system files</label>
+        <label title="Files marked as temporary usually get rewritten soon, which undoes compression."><input type="checkbox" id="Compress_Temporary"> Compress temporary files</label>
+        <label title="Files with old NTFS (LZNT1) compression are decompressed and compressed again with the selected algorithm. Needs free space for the uncompressed file while it is processed."><input type="checkbox" id="Recompress_Lznt1"> Repack old NTFS (LZNT1) compression</label>
+      </div>
+
       <label>Compression
         <select id="Compression_Mode" name="Compression">
           <option value="XPRESS4K">XPRESS4K (fast, low compression)</option>

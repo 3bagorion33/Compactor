@@ -29,6 +29,11 @@ pub struct Config {
     pub min_size: u64,
     /// Files larger than this many bytes are skipped. 0 means no limit.
     pub max_size: u64,
+    pub compress_readonly: bool,
+    pub compress_system: bool,
+    pub compress_temporary: bool,
+    /// Replace legacy NTFS (LZNT1) compression with WOF compression.
+    pub recompress_lznt1: bool,
 }
 
 pub const DEFAULT_RATIO_THRESHOLD: f32 = 0.95;
@@ -44,6 +49,10 @@ impl Default for Config {
             ratio_threshold: DEFAULT_RATIO_THRESHOLD,
             min_size: DEFAULT_MIN_SIZE,
             max_size: 0,
+            compress_readonly: false,
+            compress_system: false,
+            compress_temporary: false,
+            recompress_lznt1: false,
             excludes: vec![
                 "*:\\Windows*",
                 "*:\\System Volume Information*",

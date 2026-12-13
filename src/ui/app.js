@@ -289,7 +289,11 @@ var Gui = (function() {
 					threads: Math.max(0, Math.min(64, Math.round(num("#Threads", 0)))),
 					ratio_threshold: Math.max(0.05, Math.min(1, num("#Ratio_Threshold", 0.95))),
 					min_size: Math.max(0, Math.round(num("#Min_Size", 4) * 1024)),
-					max_size: Math.max(0, Math.round(num("#Max_Size", 0) * 1024 * 1024))
+					max_size: Math.max(0, Math.round(num("#Max_Size", 0) * 1024 * 1024)),
+					compress_readonly: !!document.getElementById("Compress_Readonly").checked,
+					compress_system: !!document.getElementById("Compress_System").checked,
+					compress_temporary: !!document.getElementById("Compress_Temporary").checked,
+					recompress_lznt1: !!document.getElementById("Recompress_Lznt1").checked
 				});
 			});
 
@@ -409,6 +413,10 @@ var Gui = (function() {
 			$("#Ratio_Threshold").val(Util.format_number(msg.ratio_threshold, 2));
 			$("#Min_Size").val(Math.round(msg.min_size / 1024 * 100) / 100);
 			$("#Max_Size").val(Math.round(msg.max_size / 1024 / 1024 * 100) / 100);
+			document.getElementById("Compress_Readonly").checked = !!msg.compress_readonly;
+			document.getElementById("Compress_System").checked = !!msg.compress_system;
+			document.getElementById("Compress_Temporary").checked = !!msg.compress_temporary;
+			document.getElementById("Recompress_Lznt1").checked = !!msg.recompress_lznt1;
 		},
 
 		version: function(date, version) {
@@ -521,7 +529,7 @@ var Gui = (function() {
 				compressed: {count: 0, logical_size: 0, physical_size: 0},
 				compressible: {count: 0, logical_size: 0, physical_size: 0},
 				skipped: {count: 0, logical_size: 0, physical_size: 0},
-				skip_reasons: {pattern: 0, size: 0, attributes: 0, incompressible: 0, error: 0}
+				skip_reasons: {pattern: 0, empty: 0, size: 0, readonly: 0, system: 0, temporary: 0, lznt1: 0, incompressible: 0, error: 0}
 			});
 		},
 
@@ -556,8 +564,12 @@ var Gui = (function() {
 			var parts = [];
 			if (r) {
 				if (r.pattern) parts.push("by patterns: " + Util.format_number(r.pattern, 0));
+				if (r.empty) parts.push("empty: " + Util.format_number(r.empty, 0));
 				if (r.size) parts.push("by size: " + Util.format_number(r.size, 0));
-				if (r.attributes) parts.push("system/read-only/temporary: " + Util.format_number(r.attributes, 0));
+				if (r.system) parts.push("system: " + Util.format_number(r.system, 0));
+				if (r.readonly) parts.push("read-only: " + Util.format_number(r.readonly, 0));
+				if (r.temporary) parts.push("temporary: " + Util.format_number(r.temporary, 0));
+				if (r.lznt1) parts.push("NTFS LZNT1: " + Util.format_number(r.lznt1, 0));
 				if (r.incompressible) parts.push("incompressible list: " + Util.format_number(r.incompressible, 0));
 				if (r.error) parts.push("errors: " + Util.format_number(r.error, 0));
 			}

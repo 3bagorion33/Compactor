@@ -44,8 +44,12 @@ pub struct FolderInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
     Pattern,
+    Empty,
     Size,
-    Attributes,
+    ReadOnly,
+    System,
+    Temporary,
+    Lznt1,
     Incompressible,
     Error,
 }
@@ -53,8 +57,12 @@ pub enum SkipReason {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct SkipReasons {
     pub pattern: usize,
+    pub empty: usize,
     pub size: usize,
-    pub attributes: usize,
+    pub readonly: usize,
+    pub system: usize,
+    pub temporary: usize,
+    pub lznt1: usize,
     pub incompressible: usize,
     pub error: usize,
 }
@@ -63,8 +71,12 @@ impl SkipReasons {
     fn add(&mut self, reason: SkipReason) {
         match reason {
             SkipReason::Pattern => self.pattern += 1,
+            SkipReason::Empty => self.empty += 1,
             SkipReason::Size => self.size += 1,
-            SkipReason::Attributes => self.attributes += 1,
+            SkipReason::ReadOnly => self.readonly += 1,
+            SkipReason::System => self.system += 1,
+            SkipReason::Temporary => self.temporary += 1,
+            SkipReason::Lznt1 => self.lznt1 += 1,
             SkipReason::Incompressible => self.incompressible += 1,
             SkipReason::Error => self.error += 1,
         }
@@ -198,6 +210,10 @@ pub struct ScanRules {
     pub includes: Option<GlobSet>,
     pub min_size: u64,
     pub max_size: u64,
+    pub compress_readonly: bool,
+    pub compress_system: bool,
+    pub compress_temporary: bool,
+    pub recompress_lznt1: bool,
 }
 
 impl ScanRules {
@@ -207,6 +223,10 @@ impl ScanRules {
             includes: c.include_globset()?,
             min_size: c.min_size,
             max_size: c.max_size,
+            compress_readonly: c.compress_readonly,
+            compress_system: c.compress_system,
+            compress_temporary: c.compress_temporary,
+            recompress_lznt1: c.recompress_lznt1,
         })
     }
 
@@ -291,18 +311,26 @@ impl Background for FolderScan {
                 }
             }
 
-            let reason = if fi.physical_size < fi.logical_size {
+            let attrs = metadata.file_attributes();
+            let lznt1 = attrs & FILE_ATTRIBUTE_COMPRESSED != 0;
+            // NTFS-compressed files also have physical < logical; with
+            // recompression on, they're candidates like any other file.
+            let already = fi.physical_size < fi.logical_size && !(lznt1 && rules.recompress_lznt1);
+
+            let reason = if already {
                 None
+            } else if fi.logical_size == 0 {
+                Some(SkipReason::Empty)
             } else if !rules.size_ok(fi.logical_size) {
                 Some(SkipReason::Size)
-            } else if metadata.file_attributes()
-                & (FILE_ATTRIBUTE_READONLY
-                    | FILE_ATTRIBUTE_SYSTEM
-                    | FILE_ATTRIBUTE_TEMPORARY
-                    | FILE_ATTRIBUTE_COMPRESSED)
-                != 0
-            {
-                Some(SkipReason::Attributes)
+            } else if attrs & FILE_ATTRIBUTE_SYSTEM != 0 && !rules.compress_system {
+                Some(SkipReason::System)
+            } else if attrs & FILE_ATTRIBUTE_READONLY != 0 && !rules.compress_readonly {
+                Some(SkipReason::ReadOnly)
+            } else if attrs & FILE_ATTRIBUTE_TEMPORARY != 0 && !rules.compress_temporary {
+                Some(SkipReason::Temporary)
+            } else if lznt1 && !rules.recompress_lznt1 {
+                Some(SkipReason::Lznt1)
             } else if excludes.is_match(entry.path()) || !rules.included(entry.path()) {
                 Some(SkipReason::Pattern)
             } else if incompressible.contains_listed(entry.path()) {
@@ -315,7 +343,7 @@ impl Background for FolderScan {
             };
 
             match reason {
-                _ if fi.physical_size < fi.logical_size => ds.push(FileKind::Compressed, fi),
+                _ if already => ds.push(FileKind::Compressed, fi),
                 Some(reason) => ds.skip(reason, fi),
                 None => ds.push(FileKind::Compressible, fi),
             }

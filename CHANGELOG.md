@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.2] - 2026-12-13
+
+### Added
+
+- Settings checkboxes: compress read-only files (the attribute is restored
+  afterwards), compress system files, compress temporary files, and repack
+  old NTFS (LZNT1) compression into WOF compression
+- Decompress also removes old NTFS (LZNT1) compression
+
+### Changed
+
+- Exclusion breakdown shows empty files, system, read-only, temporary and
+  LZNT1 files separately
+
 ## [0.11.1] - 2026-12-13
 
 ### Fixed

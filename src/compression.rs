@@ -1,5 +1,5 @@
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
@@ -7,7 +7,10 @@ use compresstimator::Compresstimator;
 use crossbeam_channel::{Receiver, Sender};
 use filetime::FileTime;
 use fs2::FileExt;
-use winapi::um::winnt::{FILE_READ_DATA, FILE_WRITE_ATTRIBUTES};
+use winapi::um::winnt::{
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_READONLY, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA,
+};
 
 use crate::compact::{self, Compression};
 use crate::folder::FileInfo;
@@ -39,17 +42,58 @@ pub struct JobResult {
 
 fn handle_file(file: &Path, op: Operation) -> io::Result<bool> {
     let meta = std::fs::metadata(&file)?;
+    let attrs = meta.file_attributes();
+    let readonly = attrs & FILE_ATTRIBUTE_READONLY != 0;
+    let lznt1 = attrs & FILE_ATTRIBUTE_COMPRESSED != 0;
+
+    // Read-only files: drop the attribute for the duration, then restore it.
+    if readonly {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&file, perms)?;
+    }
+
+    let ret = handle_open_file(file, &meta, lznt1, op);
+
+    if readonly {
+        let mut perms = std::fs::metadata(&file)
+            .map(|m| m.permissions())
+            .unwrap_or_else(|_| meta.permissions());
+        perms.set_readonly(true);
+        let restored = std::fs::set_permissions(&file, perms);
+        if ret.is_ok() {
+            restored?;
+        }
+    }
+
+    ret
+}
+
+fn handle_open_file(
+    file: &Path,
+    meta: &std::fs::Metadata,
+    lznt1: bool,
+    op: Operation,
+) -> io::Result<bool> {
+    let mut access = FILE_WRITE_ATTRIBUTES | FILE_READ_DATA;
+    if lznt1 {
+        access |= FILE_WRITE_DATA;
+    }
     let handle = std::fs::OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES | FILE_READ_DATA)
+        .access_mode(access)
         .open(&file)?;
 
     handle.try_lock_exclusive()?;
 
-    let ret = match op {
+    let ret = (|| match op {
         Operation::Compress {
             compression,
             ratio_threshold,
         } => {
+            if lznt1 {
+                // WOF compression can't be applied on top of NTFS compression.
+                compact::ntfs_uncompress_file_handle(&handle)?;
+            }
             if ratio_threshold >= 1.0 {
                 compact::compress_file_handle(&handle, compression)
             } else {
@@ -63,13 +107,19 @@ fn handle_file(file: &Path, op: Operation) -> io::Result<bool> {
                 }
             }
         }
-        Operation::Decompress => compact::uncompress_file_handle(&handle).map(|_| true),
-    };
+        Operation::Decompress => {
+            if lznt1 {
+                compact::ntfs_uncompress_file_handle(&handle).map(|_| true)
+            } else {
+                compact::uncompress_file_handle(&handle).map(|_| true)
+            }
+        }
+    })();
 
     let _ = filetime::set_file_handle_times(
         &handle,
-        Some(FileTime::from_last_access_time(&meta)),
-        Some(FileTime::from_last_modification_time(&meta)),
+        Some(FileTime::from_last_access_time(meta)),
+        Some(FileTime::from_last_modification_time(meta)),
     );
 
     handle.unlock()?;
